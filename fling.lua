@@ -1,27 +1,95 @@
 --╔══════════════════════════════════════════════════════════════╗
---║  FLING SUITE v3.1 — SELF-BOOST COLLISION FLING               ║
---║  The real mechanism. R6/R15 bypasses tune the transfer.      ║
+--║  FLING SUITE v4.0 — Emote Fling Mechanism                    ║
+--║  R6/R15 + manual toggle + Orbital/Slight/Despawn             ║
+--║  Standalone (no external UI library)                         ║
 --║  killywilliy build                                            ║
 --╚══════════════════════════════════════════════════════════════╝
 
+-- Cleanup previous instance
+if _G.FlingSuite_Cleanup then
+    pcall(_G.FlingSuite_Cleanup)
+end
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local LocalPlayer = Players.LocalPlayer
 
+-- ═══════════════════════════════════════════════════════════════
+-- CONFIG
+-- ═══════════════════════════════════════════════════════════════
 local Config = {
-    RigMode = "Auto",
-    FlingMode = "Orbital",   -- Orbital | Slight | Despawn
-    FlingPower = 500,
-    TouchFling = false,
-    LoopFling = false,
-    LoopDelay = 0.1,
+    RigMode        = "Auto",       -- "Auto" | "R6" | "R15"
+    FlingMode      = "Orbital",    -- "Orbital" | "Slight" | "Despawn"
+    Armed          = false,
+    Speed          = 16,           -- walk speed between spikes
+    Power          = 1.0,          -- multiplier 0.1 - 3.0
+    TouchFling     = false,
+    LoopFling      = true,
+    AutoStopOnDeath = true,
+    UseEmote       = true,
+    EmoteId        = "133566007754001",  -- Dropkick
+    ToggleKey      = Enum.KeyCode.X,
+    FireKey        = Enum.KeyCode.T,
 }
 
+local ModeValues = {
+    Orbital = { linear = 100000, angular = 100000 },
+    Slight  = { linear = 20000,  angular = 0 },
+    Despawn = { linear = 500000, angular = 50000 },
+}
+
+local PresetAnimations = {
+    ["Dropkick"]            = "133566007754001",
+    ["Dropkicking [TRENDY]"] = "90717656419568",
+    ["Tenna Kick"]           = "118139885865308",
+    ["MMA Kick"]             = "88347541858075",
+    ["Slap"]                 = "108225134235478",
+    ["Slap2"]                = "78221709455150",
+    ["Push"]                 = "135890160317037",
+    ["Push2"]                = "82070755455634",
+}
+local PresetNames = { "Dropkick", "Dropkicking [TRENDY]", "Tenna Kick", "MMA Kick", "Slap", "Slap2", "Push", "Push2" }
+
+-- ═══════════════════════════════════════════════════════════════
+-- STATE
+-- ═══════════════════════════════════════════════════════════════
+local flingActive   = false
+local flingTrack    = nil
+local flingThread   = nil
+local isSpike       = false
+local lastFire      = 0
+local FIRE_COOLDOWN = 0.5
+local FLING_TIMEOUT = 300
+
+local antiFlingEnabled = false
+local lastSafeCFrame   = nil
+local noClipEnabled    = false
+local noClipStates     = setmetatable({}, {__mode = "k"})
+local godEnabled       = false
+local savedSafeSpot    = nil
+
+local connections = {}
+local function track(name, conn)
+    if connections[name] then pcall(function() connections[name]:Disconnect() end) end
+    connections[name] = conn
+end
+local function untrack(name)
+    if connections[name] then
+        pcall(function() connections[name]:Disconnect() end)
+        connections[name] = nil
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- RIG DETECTION
+-- ═══════════════════════════════════════════════════════════════
 local function detectRig(char)
     if not char then return "R15" end
-    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hum = char:FindFirstChildWhichIsA("Humanoid")
     if not hum then return "R15" end
-    return hum.RigType == Enum.HumanoidRigType.R6 and "R6" or "R15"
+    if hum.RigType == Enum.HumanoidRigType.R6 then return "R6" end
+    return "R15"
 end
 
 local function resolveRig()
@@ -32,199 +100,315 @@ local function resolveRig()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- CORE: self-boost collision fling (the sample's mechanism)
+-- ANIMATION (emote lock)
 -- ═══════════════════════════════════════════════════════════════
--- Spike own HRP velocity on RenderStepped, restore next frame.
--- Collision is processed during the spike. Momentum transfers.
--- R6/R15 bypass = HOW we spike (rig-specific), not who we spike.
-
-local function selfSpike(boostVec, restoreDelay)
+local function playEmote(id)
     local char = LocalPlayer.Character
-    if not char then return end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
+    local hum = char and char:FindFirstChildWhichIsA("Humanoid")
+    if not hum then return nil end
 
-    local origVel = hrp.Velocity
-    hrp.Velocity = boostVec
-    RunService.RenderStepped:Wait()
-    if hrp and hrp.Parent then
-        hrp.Velocity = origVel
-    end
-    if restoreDelay then
-        RunService.Stepped:Wait()
-    end
+    local anim = Instance.new("Animation")
+    anim.AnimationId = "rbxassetid://" .. tostring(id)
+
+    local ok, track = pcall(function() return hum:LoadAnimation(anim) end)
+    if not ok or not track then return nil end
+
+    pcall(function()
+        track.Priority = Enum.AnimationPriority.Action
+        track.Looped   = true
+        track:Play()
+    end)
+
+    return track
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- R6 BYPASS
+-- FLING CORE
 -- ═══════════════════════════════════════════════════════════════
--- R6 has one Torso + flat HumanoidRootPart, minimal joints.
--- Clean momentum transfer. Standard spike works. No extra setup.
-
-local R6 = {}
-
-function R6.Orbital(power)
-    -- spin self + spike → target gets spiraled out
-    local char = LocalPlayer.Character
-    if not char then return end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-
-    local bav = Instance.new("BodyAngularVelocity")
-    bav.AngularVelocity = Vector3.new(0, 5000, 0)
-    bav.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
-    bav.Parent = hrp
-
-    selfSpike(hrp.Velocity * power + Vector3.new(0, power, 0), true)
-    task.delay(0.15, function() if bav then bav:Destroy() end end)
+local function getSpikeValues()
+    local m = ModeValues[Config.FlingMode] or ModeValues.Orbital
+    return m.linear * Config.Power, m.angular * Config.Power
 end
 
-function R6.Slight(power)
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    selfSpike(hrp.Velocity + Vector3.new(0, power * 0.3, 0), true)
-end
-
-function R6.Despawn(power)
-    -- massive spike → target gets culled from client's render distance
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    local orig = hrp.Velocity
-    hrp.Velocity = orig * 1e6 + Vector3.new(1e6, 1e6, 1e6)
-    RunService.RenderStepped:Wait()
-    if hrp and hrp.Parent then hrp.Velocity = orig end
-    RunService.Stepped:Wait()
-    if hrp and hrp.Parent then hrp.Velocity = orig + Vector3.new(0, 0.1, 0) end
-    RunService.RenderStepped:Wait()
-    if hrp and hrp.Parent then hrp.Velocity = orig - Vector3.new(0, 0.1, 0) end
-end
-
--- ═══════════════════════════════════════════════════════════════
--- R15 BYPASS
--- ═══════════════════════════════════════════════════════════════
--- R15's Motor6D chain damps momentum transfer.
--- Bypass: enable PlatformStand during spike so self limbs don't
--- resist, AND boost every major part so the collision frame
--- carries full momentum across joints.
-
-local R15 = {}
-
-function R15.Orbital(power)
-    local char = LocalPlayer.Character
-    if not char then return end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hrp then return end
-
-    if hum then hum.PlatformStand = true end
-
-    -- boost all parts (R15 chain damping bypass)
-    local orig = {}
-    for _, p in ipairs(char:GetDescendants()) do
-        if p:IsA("BasePart") then
-            orig[p] = p.Velocity
-            p.Velocity = p.Velocity * power + Vector3.new(0, power, 0)
-        end
-    end
-
-    local bav = Instance.new("BodyAngularVelocity")
-    bav.AngularVelocity = Vector3.new(0, 8000, 0)
-    bav.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
-    bav.Parent = hrp
-
-    RunService.RenderStepped:Wait()
-    for p, v in pairs(orig) do
-        if p and p.Parent then p.Velocity = v end
-    end
-    task.delay(0.15, function()
-        if hum then hum.PlatformStand = false end
-        if bav then bav:Destroy() end
+local function setVel(part, lin, ang)
+    pcall(function()
+        part.AssemblyLinearVelocity  = lin
+        part.AssemblyAngularVelocity = ang
     end)
 end
 
-function R15.Slight(power)
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    selfSpike(hrp.Velocity + Vector3.new(0, power * 0.3, 0), true)
-end
+local function startFling()
+    if flingActive then return end
+    if not Config.Armed then return end
 
-function R15.Despawn(power)
     local char = LocalPlayer.Character
-    if not char then return end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if hum then hum.PlatformStand = true end
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local hum  = char and char:FindFirstChildWhichIsA("Humanoid")
+    if not (hrp and hum) then return end
 
-    local orig = {}
-    for _, p in ipairs(char:GetDescendants()) do
-        if p:IsA("BasePart") then
-            orig[p] = p.Velocity
-            p.Velocity = p.Velocity * 1e6 + Vector3.new(1e6, 1e6, 1e6)
+    flingActive = true
+
+    if Config.UseEmote and Config.EmoteId and Config.EmoteId ~= "" then
+        flingTrack = playEmote(Config.EmoteId)
+    end
+
+    local isR15 = (resolveRig() == "R15")
+
+    flingThread = task.spawn(function()
+        local flip = 1
+        local timeout = tick() + FLING_TIMEOUT
+
+        local ok, err = pcall(function()
+            while flingActive do
+                if tick() > timeout then break end
+
+                RunService.Heartbeat:Wait()
+
+                local c = LocalPlayer.Character
+                local r = c and c:FindFirstChild("HumanoidRootPart")
+                local h = c and c:FindFirstChildWhichIsA("Humanoid")
+                if not (r and h) then break end
+                if Config.AutoStopOnDeath and h.Health <= 0 then break end
+
+                local dir  = h.MoveDirection
+                flip = flip * -1
+
+                local sLin, sAng = getSpikeValues()
+
+                isSpike = true
+
+                if isR15 then
+                    pcall(function() h.PlatformStand = true end)
+                end
+
+                -- SPIKE: linear + angular, both flip-alternated
+                setVel(r,
+                    Vector3.new(sLin * flip, 0, sLin * flip),
+                    Vector3.new(sAng * flip, sAng * flip, sAng * flip)
+                )
+
+                -- let physics process the spike
+                RunService.RenderStepped:Wait()
+
+                if not flingActive then break end
+
+                -- RESTORE to walk speed
+                if dir.Magnitude > 0 then
+                    local spd = Config.Speed
+                    setVel(r,
+                        Vector3.new(dir.X * spd, -2, dir.Z * spd),
+                        Vector3.zero
+                    )
+                else
+                    setVel(r, Vector3.new(0, -2, 0), Vector3.zero)
+                end
+
+                if isR15 then
+                    pcall(function() h.PlatformStand = false end)
+                end
+
+                isSpike = false
+            end
+        end)
+
+        if not ok then
+            warn("[FlingSuite] fling loop error:", err)
         end
-    end
-    RunService.RenderStepped:Wait()
-    for p, v in pairs(orig) do
-        if p and p.Parent then p.Velocity = v end
-    end
-    task.delay(0.2, function()
-        if hum then hum.PlatformStand = false end
+
+        -- cleanup
+        flingActive = false
+        isSpike = false
+
+        if flingTrack then
+            pcall(function() flingTrack:Stop() end)
+            flingTrack = nil
+        end
+
+        local c = LocalPlayer.Character
+        local r = c and c:FindFirstChild("HumanoidRootPart")
+        local h = c and c:FindFirstChildWhichIsA("Humanoid")
+        if r then
+            setVel(r, Vector3.zero, Vector3.zero)
+        end
+        if h then
+            pcall(function() h.PlatformStand = false end)
+        end
     end)
 end
 
--- ═══════════════════════════════════════════════════════════════
--- DISPATCH
--- ═══════════════════════════════════════════════════════════════
-local function doFling()
-    local rig = resolveRig()
-    local mode = Config.FlingMode
-    local p = Config.FlingPower
+local function stopFling()
+    flingActive = false
+end
 
-    if rig == "R6" then
-        if mode == "Orbital" then R6.Orbital(p)
-        elseif mode == "Slight" then R6.Slight(p)
-        elseif mode == "Despawn" then R6.Despawn(p) end
+local function toggleFling()
+    local now = tick()
+    if now - lastFire < FIRE_COOLDOWN then return end
+    lastFire = now
+
+    if flingActive then
+        stopFling()
     else
-        if mode == "Orbital" then R15.Orbital(p)
-        elseif mode == "Slight" then R15.Slight(p)
-        elseif mode == "Despawn" then R15.Despawn(p) end
+        startFling()
     end
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- TOUCH FLING — spike self when touching a player
+-- TOUCH FLING
 -- ═══════════════════════════════════════════════════════════════
-local debounce = {}
+local touchDebounce = {}
 local touchConn = nil
 
 local function onTouch(hit)
     if not Config.TouchFling then return end
+    if not Config.Armed then return end
+
     local model = hit:FindFirstAncestorOfClass("Model")
     if not model then return end
+
     local target = Players:GetPlayerFromCharacter(model)
     if not target or target == LocalPlayer then return end
 
     local now = tick()
-    if debounce[target] and now - debounce[target] < 0.15 then return end
-    debounce[target] = now
+    if touchDebounce[target] and now - touchDebounce[target] < 0.15 then return end
+    touchDebounce[target] = now
 
-    doFling()
+    if not flingActive then
+        startFling()
+        if not Config.LoopFling then
+            task.delay(0.3, function()
+                if flingActive then stopFling() end
+            end)
+        end
+    end
 end
 
 local function bindTouch()
-    if touchConn then touchConn:Disconnect() end
+    if touchConn then
+        pcall(function() touchConn:Disconnect() end)
+        touchConn = nil
+    end
     local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
     touchConn = hrp.Touched:Connect(onTouch)
 end
 
-LocalPlayer.CharacterAdded:Connect(function()
-    task.wait(0.3)
-    bindTouch()
-end)
-if LocalPlayer.Character then bindTouch() end
+-- ═══════════════════════════════════════════════════════════════
+-- ANTI-FLING (defense)
+-- ═══════════════════════════════════════════════════════════════
+local function setAntiFling(state)
+    antiFlingEnabled = state
+    if state then
+        local char = LocalPlayer.Character
+        local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then lastSafeCFrame = hrp.CFrame end
+
+        untrack("antiFlingLoop")
+        local conn = RunService.Stepped:Connect(function()
+            if not antiFlingEnabled then return end
+            if isSpike then return end  -- don't cancel our own fling
+
+            local c = LocalPlayer.Character
+            local r = c and c:FindFirstChild("HumanoidRootPart")
+            local h = c and c:FindFirstChildWhichIsA("Humanoid")
+            if not (r and h) then return end
+            if h.Health <= 0 then return end
+
+            local vel = r.AssemblyLinearVelocity
+            local ang = r.AssemblyAngularVelocity
+
+            local isFlinged = ang.Magnitude > 120
+                           or vel.Magnitude > 500
+                           or vel.Y > 400
+                           or vel.Y < -500
+
+            if isFlinged then
+                r.AssemblyLinearVelocity  = Vector3.zero
+                r.AssemblyAngularVelocity = Vector3.zero
+                if lastSafeCFrame then r.CFrame = lastSafeCFrame end
+
+                local st = h:GetState()
+                if st == Enum.HumanoidStateType.Physics or st == Enum.HumanoidStateType.Ragdoll then
+                    pcall(function() h:ChangeState(Enum.HumanoidStateType.Running) end)
+                end
+            else
+                if vel.Magnitude < 100 and ang.Magnitude < 50 then
+                    lastSafeCFrame = r.CFrame
+                end
+            end
+        end)
+        track("antiFlingLoop", conn)
+    else
+        untrack("antiFlingLoop")
+        lastSafeCFrame = nil
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- NOCLIP
+-- ═══════════════════════════════════════════════════════════════
+local function hookNoClip(char)
+    if not noClipEnabled or not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") and noClipStates[part] == nil then
+            noClipStates[part] = part.CanCollide
+        end
+    end
+    if noClipEnabled then
+        for part in pairs(noClipStates) do
+            if part and part.Parent then
+                pcall(function() part.CanCollide = false end)
+            end
+        end
+    end
+end
+
+local function setNoClip(state)
+    noClipEnabled = state
+    if state then
+        if LocalPlayer.Character then hookNoClip(LocalPlayer.Character) end
+        untrack("noclipLoop")
+        local conn = RunService.Stepped:Connect(function()
+            if not noClipEnabled then return end
+            local char = LocalPlayer.Character
+            if not char then return end
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide then
+                    if noClipStates[part] == nil then noClipStates[part] = true end
+                    pcall(function() part.CanCollide = false end)
+                end
+            end
+        end)
+        track("noclipLoop", conn)
+    else
+        untrack("noclipLoop")
+        for part, orig in pairs(noClipStates) do
+            if part and part.Parent then
+                pcall(function() part.CanCollide = orig end)
+            end
+        end
+        for k in pairs(noClipStates) do noClipStates[k] = nil end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- GODMODE
+-- ═══════════════════════════════════════════════════════════════
+local function setGod(state)
+    godEnabled = state
+    if state then
+        untrack("godLoop")
+        local conn = RunService.Heartbeat:Connect(function()
+            if not godEnabled then return end
+            local char = LocalPlayer.Character
+            local hum  = char and char:FindFirstChildWhichIsA("Humanoid")
+            if hum then pcall(function() hum.Health = 100 end) end
+        end)
+        track("godLoop", conn)
+    else
+        untrack("godLoop")
+    end
+end
 
 -- ═══════════════════════════════════════════════════════════════
 -- GUI
@@ -236,52 +420,55 @@ ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local Main = Instance.new("Frame")
-Main.Size = UDim2.new(0, 320, 0, 420)
+Main.Size = UDim2.new(0, 320, 0, 500)
 Main.Position = UDim2.new(0, 20, 0, 20)
-Main.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+Main.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
 Main.BorderSizePixel = 0
 Main.Active = true
 Main.Draggable = true
 Main.Parent = ScreenGui
-local Corner = Instance.new("UICorner")
-Corner.CornerRadius = UDim.new(0, 8)
-Corner.Parent = Main
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = Main
 
 local Title = Instance.new("TextLabel")
-Title.Size = UDim2.new(1, 0, 0, 36)
+Title.Size = UDim2.new(1, 0, 0, 34)
 Title.BackgroundTransparency = 1
-Title.Text = "FLING SUITE v3.1"
-Title.TextColor3 = Color3.fromRGB(255, 80, 80)
+Title.Text = "FLING SUITE v4"
+Title.TextColor3 = Color3.fromRGB(255, 70, 70)
 Title.Font = Enum.Font.GothamBlack
 Title.TextSize = 18
 Title.Parent = Main
 
-local RigStatus = Instance.new("TextLabel")
-RigStatus.Size = UDim2.new(1, 0, 0, 22)
-RigStatus.Position = UDim2.new(0, 0, 0, 36)
-RigStatus.BackgroundTransparency = 1
-RigStatus.Text = "Detected: " .. detectRig(LocalPlayer.Character)
-RigStatus.TextColor3 = Color3.fromRGB(180, 180, 190)
-RigStatus.Font = Enum.Font.Gotham
-RigStatus.TextSize = 12
-RigStatus.Parent = Main
+local Status = Instance.new("TextLabel")
+Status.Size = UDim2.new(1, -20, 0, 20)
+Status.Position = UDim2.new(0, 10, 0, 34)
+Status.BackgroundTransparency = 1
+Status.Text = "Armed: OFF | Active: OFF"
+Status.TextColor3 = Color3.fromRGB(150, 160, 175)
+Status.Font = Enum.Font.Gotham
+Status.TextSize = 11
+Status.TextXAlignment = Enum.TextXAlignment.Left
+Status.Parent = Main
 
-local RigRow = Instance.new("Frame")
-RigRow.Size = UDim2.new(1, -20, 0, 30)
-RigRow.Position = UDim2.new(0, 10, 0, 64)
-RigRow.BackgroundTransparency = 1
-RigRow.Parent = Main
+local function updateStatus()
+    Status.Text = string.format("Armed: %s | Active: %s | Rig: %s",
+        Config.Armed and "ON" or "OFF",
+        flingActive and "ON" or "OFF",
+        resolveRig())
+end
 
+-- Rig buttons
 local function makeRigBtn(text, xPos, mode)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0, 96, 1, 0)
-    btn.Position = UDim2.new(0, xPos, 0, 0)
-    btn.BackgroundColor3 = (Config.RigMode == mode) and Color3.fromRGB(80, 180, 120) or Color3.fromRGB(45, 45, 55)
+    btn.Size = UDim2.new(0, 96, 0, 28)
+    btn.Position = UDim2.new(0, 10 + xPos, 0, 62)
+    btn.BackgroundColor3 = (Config.RigMode == mode) and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Text = text
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 12
-    btn.Parent = RigRow
+    btn.Parent = Main
     local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, 6)
     c.Parent = btn
@@ -289,35 +476,41 @@ local function makeRigBtn(text, xPos, mode)
 end
 
 local AutoBtn = makeRigBtn("AUTO", 0, "Auto")
-local R6Btn = makeRigBtn("R6", 100, "R6")
-local R15Btn = makeRigBtn("R15", 200, "R15")
+local R6Btn   = makeRigBtn("R6", 100, "R6")
+local R15Btn  = makeRigBtn("R15", 200, "R15")
 
 local function refreshRig()
-    AutoBtn.BackgroundColor3 = (Config.RigMode == "Auto") and Color3.fromRGB(80, 180, 120) or Color3.fromRGB(45, 45, 55)
-    R6Btn.BackgroundColor3 = (Config.RigMode == "R6") and Color3.fromRGB(80, 180, 120) or Color3.fromRGB(45, 45, 55)
-    R15Btn.BackgroundColor3 = (Config.RigMode == "R15") and Color3.fromRGB(80, 180, 120) or Color3.fromRGB(45, 45, 55)
+    AutoBtn.BackgroundColor3 = (Config.RigMode == "Auto") and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
+    R6Btn.BackgroundColor3   = (Config.RigMode == "R6")   and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
+    R15Btn.BackgroundColor3  = (Config.RigMode == "R15")  and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
+    updateStatus()
 end
-
 AutoBtn.MouseButton1Click:Connect(function() Config.RigMode = "Auto"; refreshRig() end)
 R6Btn.MouseButton1Click:Connect(function() Config.RigMode = "R6"; refreshRig() end)
 R15Btn.MouseButton1Click:Connect(function() Config.RigMode = "R15"; refreshRig() end)
 
-local ModeRow = Instance.new("Frame")
-ModeRow.Size = UDim2.new(1, -20, 0, 30)
-ModeRow.Position = UDim2.new(0, 10, 0, 106)
-ModeRow.BackgroundTransparency = 1
-ModeRow.Parent = Main
+-- Mode buttons
+local ModeLabel = Instance.new("TextLabel")
+ModeLabel.Size = UDim2.new(1, -20, 0, 16)
+ModeLabel.Position = UDim2.new(0, 10, 0, 96)
+ModeLabel.BackgroundTransparency = 1
+ModeLabel.Text = "Fling Mode"
+ModeLabel.TextColor3 = Color3.fromRGB(140, 150, 165)
+ModeLabel.Font = Enum.Font.Gotham
+ModeLabel.TextSize = 10
+ModeLabel.TextXAlignment = Enum.TextXAlignment.Left
+ModeLabel.Parent = Main
 
 local function makeModeBtn(text, xPos, mode)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0, 96, 1, 0)
-    btn.Position = UDim2.new(0, xPos, 0, 0)
-    btn.BackgroundColor3 = (Config.FlingMode == mode) and Color3.fromRGB(220, 80, 80) or Color3.fromRGB(45, 45, 55)
+    btn.Size = UDim2.new(0, 96, 0, 28)
+    btn.Position = UDim2.new(0, 10 + xPos, 0, 114)
+    btn.BackgroundColor3 = (Config.FlingMode == mode) and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(40, 45, 55)
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.Text = text
     btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 12
-    btn.Parent = ModeRow
+    btn.TextSize = 11
+    btn.Parent = Main
     local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, 6)
     c.Parent = btn
@@ -329,133 +522,252 @@ local SltBtn = makeModeBtn("SLIGHT", 100, "Slight")
 local DspBtn = makeModeBtn("DESPAWN", 200, "Despawn")
 
 local function refreshMode()
-    OrbBtn.BackgroundColor3 = (Config.FlingMode == "Orbital") and Color3.fromRGB(220, 80, 80) or Color3.fromRGB(45, 45, 55)
-    SltBtn.BackgroundColor3 = (Config.FlingMode == "Slight") and Color3.fromRGB(220, 80, 80) or Color3.fromRGB(45, 45, 55)
-    DspBtn.BackgroundColor3 = (Config.FlingMode == "Despawn") and Color3.fromRGB(220, 80, 80) or Color3.fromRGB(45, 45, 55)
+    OrbBtn.BackgroundColor3 = (Config.FlingMode == "Orbital") and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(40, 45, 55)
+    SltBtn.BackgroundColor3 = (Config.FlingMode == "Slight")  and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(40, 45, 55)
+    DspBtn.BackgroundColor3 = (Config.FlingMode == "Despawn") and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(40, 45, 55)
 end
-
 OrbBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Orbital"; refreshMode() end)
-SltBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Slight"; refreshMode() end)
+SltBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Slight";  refreshMode() end)
 DspBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Despawn"; refreshMode() end)
 
-local TouchBtn = Instance.new("TextButton")
-TouchBtn.Size = UDim2.new(1, -20, 0, 36)
-TouchBtn.Position = UDim2.new(0, 10, 0, 146)
-TouchBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-TouchBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-TouchBtn.Text = "TOUCH FLING: OFF"
-TouchBtn.Font = Enum.Font.GothamBold
-TouchBtn.TextSize = 13
-TouchBtn.Parent = Main
-local tbc = Instance.new("UICorner")
-tbc.CornerRadius = UDim.new(0, 6)
-tbc.Parent = TouchBtn
+-- Emote cycle button
+local EmoteLabel = Instance.new("TextLabel")
+EmoteLabel.Size = UDim2.new(1, -20, 0, 16)
+EmoteLabel.Position = UDim2.new(0, 10, 0, 150)
+EmoteLabel.BackgroundTransparency = 1
+EmoteLabel.Text = "Emote Animation"
+EmoteLabel.TextColor3 = Color3.fromRGB(140, 150, 165)
+EmoteLabel.Font = Enum.Font.Gotham
+EmoteLabel.TextSize = 10
+EmoteLabel.TextXAlignment = Enum.TextXAlignment.Left
+EmoteLabel.Parent = Main
 
-TouchBtn.MouseButton1Click:Connect(function()
-    Config.TouchFling = not Config.TouchFling
-    TouchBtn.Text = "TOUCH FLING: " .. (Config.TouchFling and "ON" or "OFF")
-    TouchBtn.BackgroundColor3 = Config.TouchFling and Color3.fromRGB(80, 180, 120) or Color3.fromRGB(45, 45, 55)
+local emoteIndex = 1
+for i, name in ipairs(PresetNames) do
+    if PresetAnimations[name] == Config.EmoteId then emoteIndex = i; break end
+end
+
+local EmoteBtn = Instance.new("TextButton")
+EmoteBtn.Size = UDim2.new(1, -20, 0, 28)
+EmoteBtn.Position = UDim2.new(0, 10, 0, 168)
+EmoteBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
+EmoteBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+EmoteBtn.Text = PresetNames[emoteIndex] .. " (click to cycle)"
+EmoteBtn.Font = Enum.Font.Gotham
+EmoteBtn.TextSize = 12
+EmoteBtn.Parent = Main
+local ebc = Instance.new("UICorner")
+ebc.CornerRadius = UDim.new(0, 6)
+ebc.Parent = EmoteBtn
+
+EmoteBtn.MouseButton1Click:Connect(function()
+    emoteIndex = emoteIndex % #PresetNames + 1
+    local name = PresetNames[emoteIndex]
+    Config.EmoteId = PresetAnimations[name]
+    EmoteBtn.Text = name .. " (click to cycle)"
 end)
 
-local ManualBtn = Instance.new("TextButton")
-ManualBtn.Size = UDim2.new(1, -20, 0, 42)
-ManualBtn.Position = UDim2.new(0, 10, 0, 190)
-ManualBtn.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
-ManualBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-ManualBtn.Text = "FLING NOW"
-ManualBtn.Font = Enum.Font.GothamBlack
-ManualBtn.TextSize = 15
-ManualBtn.Parent = Main
-local mc = Instance.new("UICorner")
-mc.CornerRadius = UDim.new(0, 6)
-mc.Parent = ManualBtn
+-- Custom ID
+local CustomBox = Instance.new("TextBox")
+CustomBox.Size = UDim2.new(1, -20, 0, 26)
+CustomBox.Position = UDim2.new(0, 10, 0, 200)
+CustomBox.BackgroundColor3 = Color3.fromRGB(30, 35, 45)
+CustomBox.TextColor3 = Color3.fromRGB(200, 210, 220)
+CustomBox.PlaceholderText = "Custom Emote ID (optional)"
+CustomBox.Font = Enum.Font.Gotham
+CustomBox.TextSize = 11
+CustomBox.Parent = Main
+local cbc = Instance.new("UICorner")
+cbc.CornerRadius = UDim.new(0, 6)
+cbc.Parent = CustomBox
 
-ManualBtn.MouseButton1Click:Connect(doFling)
-
-local PowerLabel = Instance.new("TextLabel")
-PowerLabel.Size = UDim2.new(1, -20, 0, 18)
-PowerLabel.Position = UDim2.new(0, 10, 0, 242)
-PowerLabel.BackgroundTransparency = 1
-PowerLabel.Text = "Power: " .. Config.FlingPower
-PowerLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
-PowerLabel.Font = Enum.Font.Gotham
-PowerLabel.TextSize = 11
-PowerLabel.TextXAlignment = Enum.TextXAlignment.Left
-PowerLabel.Parent = Main
-
-local PowerBar = Instance.new("Frame")
-PowerBar.Size = UDim2.new(1, -20, 0, 8)
-PowerBar.Position = UDim2.new(0, 10, 0, 264)
-PowerBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-PowerBar.BorderSizePixel = 0
-PowerBar.Parent = Main
-local pbc = Instance.new("UICorner")
-pbc.CornerRadius = UDim.new(0, 4)
-pbc.Parent = PowerBar
-
-local PowerFill = Instance.new("Frame")
-PowerFill.Size = UDim2.new(0, 0, 1, 0)
-PowerFill.BackgroundColor3 = Color3.fromRGB(220, 80, 80)
-PowerFill.BorderSizePixel = 0
-PowerFill.Parent = PowerBar
-local pfc = Instance.new("UICorner")
-pfc.CornerRadius = UDim.new(0, 4)
-pfc.Parent = PowerFill
-
-local PowerBtn = Instance.new("TextButton")
-PowerBtn.Size = UDim2.new(1, -20, 0, 24)
-PowerBtn.Position = UDim2.new(0, 10, 0, 280)
-PowerBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-PowerBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-PowerBtn.Text = "Set Power (cycle)"
-PowerBtn.Font = Enum.Font.Gotham
-PowerBtn.TextSize = 11
-PowerBtn.Parent = Main
-local pbc2 = Instance.new("UICorner")
-pbc2.CornerRadius = UDim.new(0, 6)
-pbc2.Parent = PowerBtn
-
-local powerSteps = {100, 300, 500, 800, 1200, 2000, 5000}
-local powerIndex = 3
-
-PowerBtn.MouseButton1Click:Connect(function()
-    powerIndex = powerIndex % #powerSteps + 1
-    Config.FlingPower = powerSteps[powerIndex]
-    PowerLabel.Text = "Power: " .. Config.FlingPower
-    PowerFill.Size = UDim2.new(powerIndex / #powerSteps, 0, 1, 0)
-end)
-
-local LoopBtn = Instance.new("TextButton")
-LoopBtn.Size = UDim2.new(1, -20, 0, 28)
-LoopBtn.Position = UDim2.new(0, 10, 0, 310)
-LoopBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-LoopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-LoopBtn.Text = "Loop: OFF"
-LoopBtn.Font = Enum.Font.GothamBold
-LoopBtn.TextSize = 12
-LoopBtn.Parent = Main
-local lc = Instance.new("UICorner")
-lc.CornerRadius = UDim.new(0, 6)
-lc.Parent = LoopBtn
-
-LoopBtn.MouseButton1Click:Connect(function()
-    Config.LoopFling = not Config.LoopFling
-    LoopBtn.Text = "Loop: " .. (Config.LoopFling and "ON" or "OFF")
-    LoopBtn.BackgroundColor3 = Config.LoopFling and Color3.fromRGB(80, 180, 120) or Color3.fromRGB(45, 45, 55)
-end)
-
--- loop: continuous spike as you walk into targets
-task.spawn(function()
-    while true do
-        task.wait(Config.LoopDelay)
-        if Config.LoopFling and Config.TouchFling then
-            doFling()
-        end
+CustomBox.FocusLost:Connect(function()
+    local txt = CustomBox.Text:match("%d+")
+    if txt and txt ~= "" then
+        Config.EmoteId = txt
     end
 end)
 
-LocalPlayer.CharacterAdded:Connect(function(char)
-    task.wait(0.3)
-    RigStatus.Text = "Detected: " .. detectRig(char)
-    bindTouch()
+-- Arm button (big)
+local ArmBtn = Instance.new("TextButton")
+ArmBtn.Size = UDim2.new(1, -20, 0, 42)
+ArmBtn.Position = UDim2.new(0, 10, 0, 234)
+ArmBtn.BackgroundColor3 = Color3.fromRGB(60, 70, 85)
+ArmBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ArmBtn.Text = "ARM: OFF"
+ArmBtn.Font = Enum.Font.GothamBlack
+ArmBtn.TextSize = 15
+ArmBtn.Parent = Main
+local abc = Instance.new("UICorner")
+abc.CornerRadius = UDim.new(0, 6)
+abc.Parent = ArmBtn
+
+ArmBtn.MouseButton1Click:Connect(function()
+    Config.Armed = not Config.Armed
+    ArmBtn.Text = "ARM: " .. (Config.Armed and "ON" or "OFF")
+    ArmBtn.BackgroundColor3 = Config.Armed and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(60, 70, 85)
+    if not Config.Armed and flingActive then stopFling() end
+    updateStatus()
 end)
+
+-- Stop button
+local StopBtn = Instance.new("TextButton")
+StopBtn.Size = UDim2.new(1, -20, 0, 34)
+StopBtn.Position = UDim2.new(0, 10, 0, 282)
+StopBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+StopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+StopBtn.Text = "STOP FLING (or press T)"
+StopBtn.Font = Enum.Font.GothamBold
+StopBtn.TextSize = 13
+StopBtn.Parent = Main
+local sbc = Instance.new("UICorner")
+sbc.CornerRadius = UDim.new(0, 6)
+sbc.Parent = StopBtn
+
+StopBtn.MouseButton1Click:Connect(function()
+    if flingActive then stopFling() end
+    updateStatus()
+end)
+
+-- Speed slider
+local SpeedLabel = Instance.new("TextLabel")
+SpeedLabel.Size = UDim2.new(1, -20, 0, 16)
+SpeedLabel.Position = UDim2.new(0, 10, 0, 322)
+SpeedLabel.BackgroundTransparency = 1
+SpeedLabel.Text = "Walk Speed: " .. Config.Speed
+SpeedLabel.TextColor3 = Color3.fromRGB(160, 170, 185)
+SpeedLabel.Font = Enum.Font.Gotham
+SpeedLabel.TextSize = 10
+SpeedLabel.TextXAlignment = Enum.TextXAlignment.Left
+SpeedLabel.Parent = Main
+
+local SpeedBtn = Instance.new("TextButton")
+SpeedBtn.Size = UDim2.new(1, -20, 0, 24)
+SpeedBtn.Position = UDim2.new(0, 10, 0, 340)
+SpeedBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
+SpeedBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+SpeedBtn.Text = "Click to cycle (16 → 200)"
+SpeedBtn.Font = Enum.Font.Gotham
+SpeedBtn.TextSize = 11
+SpeedBtn.Parent = Main
+local spbc = Instance.new("UICorner")
+spbc.CornerRadius = UDim.new(0, 6)
+spbc.Parent = SpeedBtn
+
+local speedSteps = {16, 32, 64, 100, 150, 200}
+local speedIdx = 1
+SpeedBtn.MouseButton1Click:Connect(function()
+    speedIdx = speedIdx % #speedSteps + 1
+    Config.Speed = speedSteps[speedIdx]
+    SpeedLabel.Text = "Walk Speed: " .. Config.Speed
+end)
+
+-- Power slider
+local PowerLabel = Instance.new("TextLabel")
+PowerLabel.Size = UDim2.new(1, -20, 0, 16)
+PowerLabel.Position = UDim2.new(0, 10, 0, 370)
+PowerLabel.BackgroundTransparency = 1
+PowerLabel.Text = "Power: 1.0x"
+PowerLabel.TextColor3 = Color3.fromRGB(160, 170, 185)
+PowerLabel.Font = Enum.Font.Gotham
+PowerLabel.TextSize = 10
+PowerLabel.TextXAlignment = Enum.TextXAlignment.Left
+PowerLabel.Parent = Main
+
+local PowerBtn = Instance.new("TextButton")
+PowerBtn.Size = UDim2.new(1, -20, 0, 24)
+PowerBtn.Position = UDim2.new(0, 10, 0, 388)
+PowerBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
+PowerBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+PowerBtn.Text = "Click to cycle (0.1x → 3.0x)"
+PowerBtn.Font = Enum.Font.Gotham
+PowerBtn.TextSize = 11
+PowerBtn.Parent = Main
+local pwbc = Instance.new("UICorner")
+pwbc.CornerRadius = UDim.new(0, 6)
+pwbc.Parent = PowerBtn
+
+local powerSteps = {0.1, 0.5, 1.0, 1.5, 2.0, 3.0}
+local powerIdx = 3
+PowerBtn.MouseButton1Click:Connect(function()
+    powerIdx = powerIdx % #powerSteps + 1
+    Config.Power = powerSteps[powerIdx]
+    PowerLabel.Text = string.format("Power: %.1fx", Config.Power)
+end)
+
+-- Toggle row: touch + loop
+local function makeToggle(text, xPos, yPos, getState, setState)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 145, 0, 26)
+    btn.Position = UDim2.new(0, 10 + xPos, 0, yPos)
+    btn.BackgroundColor3 = getState() and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Text = text .. ": " .. (getState() and "ON" or "OFF")
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Parent = Main
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 6)
+    c.Parent = btn
+    btn.MouseButton1Click:Connect(function()
+        setState(not getState())
+        btn.Text = text .. ": " .. (getState() and "ON" or "OFF")
+        btn.BackgroundColor3 = getState() and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
+    end)
+    return btn
+end
+
+makeToggle("Touch", 0, 422, function() return Config.TouchFling end, function(v) Config.TouchFling = v end)
+makeToggle("Loop", 155, 422, function() return Config.LoopFling end, function(v) Config.LoopFling = v end)
+makeToggle("Anti-Fling", 0, 452, function() return antiFlingEnabled end, function(v) setAntiFling(v) end)
+makeToggle("NoClip", 155, 452, function() return noClipEnabled end, function(v) setNoClip(v) end)
+
+-- ═══════════════════════════════════════════════════════════════
+-- KEYBINDS
+-- ═══════════════════════════════════════════════════════════════
+track("input", UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == Config.FireKey then
+        toggleFling()
+        updateStatus()
+    elseif input.KeyCode == Config.ToggleKey then
+        Config.Armed = not Config.Armed
+        ArmBtn.Text = "ARM: " .. (Config.Armed and "ON" or "OFF")
+        ArmBtn.BackgroundColor3 = Config.Armed and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(60, 70, 85)
+        if not Config.Armed and flingActive then stopFling() end
+        updateStatus()
+    end
+end))
+
+-- ═══════════════════════════════════════════════════════════════
+-- CHARACTER RESPAWN
+-- ═══════════════════════════════════════════════════════════════
+track("charAdded", LocalPlayer.CharacterAdded:Connect(function()
+    flingActive = false
+    if flingTrack then pcall(function() flingTrack:Stop() end); flingTrack = nil end
+    task.wait(0.4)
+    bindTouch()
+    if noClipEnabled then hookNoClip(LocalPlayer.Character) end
+    updateStatus()
+end))
+
+if LocalPlayer.Character then
+    bindTouch()
+end
+
+updateStatus()
+
+-- ═══════════════════════════════════════════════════════════════
+-- GLOBAL CLEANUP
+-- ═══════════════════════════════════════════════════════════════
+_G.FlingSuite_Cleanup = function()
+    flingActive = false
+    if flingTrack then pcall(function() flingTrack:Stop() end) end
+    for name, _ in pairs(connections) do untrack(name) end
+    if touchConn then pcall(function() touchConn:Disconnect() end) end
+    if ScreenGui and ScreenGui.Parent then
+        pcall(function() ScreenGui:Destroy() end)
+    end
+end
+
+print("[FlingSuite v4] Loaded. Armed with X, fire with T.")
