@@ -1,6 +1,6 @@
 --╔══════════════════════════════════════════════════════════════╗
---║  FLING SUITE v4.3 — Loop Teleport INTO Target                ║
---║  Teleport inside → spike → target gets flung                  ║
+--║  FLING SUITE v4.4 — Hold-Until-Flung Loop                    ║
+--║  Teleport inside → hold until target velocity confirms flung  ║
 --║  killywilliy build                                            ║
 --╚══════════════════════════════════════════════════════════════╝
 
@@ -30,10 +30,14 @@ local Config = {
     ToggleKey      = Enum.KeyCode.X,
     FireKey        = Enum.KeyCode.T,
     -- Loop timings
-    LoopTeleportDelay  = 0.03,
-    LoopSpikeDuration  = 0.18,   -- longer spike = more collision frames
-    LoopPlayerDelay    = 0.12,
-    LoopCycleDelay     = 0.4,
+    LoopTeleportDelay    = 0.03,   -- wait after teleport before spiking
+    LoopSpikeDuration    = 0.5,    -- max time to hold per target
+    LoopPlayerDelay      = 0.12,   -- pause between targets
+    LoopCycleDelay       = 0.4,    -- pause between full cycles
+    -- Flung detection
+    LoopFlingVelThreshold = 80,    -- target linear speed = flung
+    LoopFlingAngThreshold = 40,    -- target angular speed = flung
+    LoopMinHoldTime       = 0.08,  -- minimum time on target before checking
 }
 
 local ModeValues = {
@@ -165,8 +169,23 @@ local function stopFling()
     flingActive = false
 end
 
+-- Check if target got flung — velocity exceeded threshold
+local function isTargetFlung(targetChar)
+    if not targetChar then return false end
+    local hrp = targetChar:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+
+    local lin = hrp.AssemblyLinearVelocity
+    local ang = hrp.AssemblyAngularVelocity
+
+    return lin.Magnitude > Config.LoopFlingVelThreshold
+        or ang.Magnitude > Config.LoopFlingAngThreshold
+        or lin.Y > Config.LoopFlingVelThreshold
+        or lin.Y < -Config.LoopFlingVelThreshold
+end
+
 -- ═══════════════════════════════════════════════════════════════
--- NORMAL FLING (touch-based, self-spike)
+-- NORMAL FLING
 -- ═══════════════════════════════════════════════════════════════
 local function startNormalFling()
     if flingActive then return end
@@ -245,7 +264,7 @@ local function startNormalFling()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- LOOP FLING — teleport INSIDE target, spike, repeat
+-- LOOP FLING — HOLD UNTIL FLUNG
 -- ═══════════════════════════════════════════════════════════════
 local function getValidTargets()
     local list = {}
@@ -304,7 +323,7 @@ local function startLoopFling()
                                     break
                                 end
 
-                                -- 1. TELEPORT INSIDE TARGET (exact HRP overlap)
+                                -- 1. Teleport INSIDE target
                                 pcall(function()
                                     myHRP.CFrame = tHRP.CFrame
                                 end)
@@ -313,30 +332,42 @@ local function startLoopFling()
 
                                 if not flingActive then break end
 
-                                -- 2. SPIKE — collision with overlapping target flings them
+                                -- 2. SPIKE AND HOLD UNTIL FLUNG
                                 local sLin, sAng = getSpikeValues()
-                                local spikeEnd = tick() + Config.LoopSpikeDuration
+                                local holdStart = tick()
+                                local maxHold = holdStart + Config.LoopSpikeDuration
                                 local flip = 1
 
                                 isSpike = true
 
-                                while tick() < spikeEnd and flingActive do
+                                while flingActive and tick() < maxHold do
                                     RunService.Heartbeat:Wait()
 
                                     local c = LocalPlayer.Character
                                     local r = c and c:FindFirstChild("HumanoidRootPart")
                                     if not r then break end
 
-                                    -- Re-track target in case they moved
+                                    -- Re-fetch target in case they died/respawned
                                     local tc = target.Character
                                     local tr = tc and tc:FindFirstChild("HumanoidRootPart")
+                                    local th = tc and tc:FindFirstChildWhichIsA("Humanoid")
 
-                                    -- Stay glued inside target every other frame
-                                    if tr and flip == 1 then
-                                        pcall(function()
-                                            r.CFrame = tr.CFrame
-                                        end)
+                                    if not (tr and th and th.Health > 0) then
+                                        break
                                     end
+
+                                    -- Check if target is now flung
+                                    local elapsed = tick() - holdStart
+                                    if elapsed > Config.LoopMinHoldTime then
+                                        if isTargetFlung(tc) then
+                                            break
+                                        end
+                                    end
+
+                                    -- STAY GLUED TO TARGET — every frame
+                                    pcall(function()
+                                        r.CFrame = tr.CFrame
+                                    end)
 
                                     flip = flip * -1
 
@@ -580,7 +611,7 @@ corner.Parent = Main
 local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, 0, 0, 34)
 Title.BackgroundTransparency = 1
-Title.Text = "FLING SUITE v4.3"
+Title.Text = "FLING SUITE v4.4"
 Title.TextColor3 = Color3.fromRGB(255, 70, 70)
 Title.Font = Enum.Font.GothamBlack
 Title.TextSize = 18
@@ -861,7 +892,7 @@ local LoopInfo = Instance.new("TextLabel")
 LoopInfo.Size = UDim2.new(1, -20, 0, 30)
 LoopInfo.Position = UDim2.new(0, 10, 0, 486)
 LoopInfo.BackgroundTransparency = 1
-LoopInfo.Text = "Loop ON: teleports INSIDE each player, spikes → they get flung."
+LoopInfo.Text = "Loop ON: glues inside player, spikes UNTIL their velocity confirms flung (max 0.5s)."
 LoopInfo.TextColor3 = Color3.fromRGB(120, 130, 145)
 LoopInfo.Font = Enum.Font.Gotham
 LoopInfo.TextSize = 9
@@ -917,4 +948,4 @@ _G.FlingSuite_Cleanup = function()
     end
 end
 
-print("[FlingSuite v4.3] Loaded. Loop teleports INSIDE target.")
+print("[FlingSuite v4.4] Loaded. Loop holds until target is flung.")
