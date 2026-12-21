@@ -1,8 +1,6 @@
 --╔══════════════════════════════════════════════════════════════╗
---║  FLING SUITE v4.7                                            ║
---║  Team Detection + Hold-Until-Flung + Single Target Dropdown  ║
---║  Target list: username-first, all players, teammates OK      ║
---║  Single Target works without Loop toggle                     ║
+--║  FLING SUITE v4.8                                            ║
+--║  Glue-back after physics + walking-speed flung baseline      ║
 --║  killywilliy build                                            ║
 --╚══════════════════════════════════════════════════════════════╝
 
@@ -37,12 +35,16 @@ local Config = {
     SelectedTarget   = "",
     SingleTargetLoop = false,
     LoopTeleportDelay    = 0.03,
-    LoopSpikeDuration    = 0.5,
+    LoopSpikeDuration    = 0.6,
     LoopPlayerDelay      = 0.12,
     LoopCycleDelay       = 0.4,
+    -- Flung detection — now relative to target's walk speed
     LoopFlingVelThreshold = 80,
     LoopFlingAngThreshold = 40,
     LoopMinHoldTime       = 0.08,
+    -- Baseline multipliers
+    WalkSpeedMultVel = 3,     -- velocity > walkSpeed * this = flung
+    WalkSpeedMultAng = 2,     -- angular > walkSpeed * this = flung
 }
 
 local ModeValues = {
@@ -106,23 +108,17 @@ function TeamDetector.GetInfo(player)
     if not player then return nil end
 
     local info = {
-        player      = player,
-        team        = nil,
-        teamName    = nil,
-        teamColor   = nil,
-        neutral     = true,
-        customTag   = nil,
-        bodyColor   = nil,
-        hasAnyTeam  = false,
+        player = player, team = nil, teamName = nil, teamColor = nil,
+        neutral = true, customTag = nil, bodyColor = nil, hasAnyTeam = false,
     }
 
     local ok, team = pcall(function() return player.Team end)
     if ok and team then
-        info.team     = team
+        info.team = team
         info.teamName = team.Name
         local ok2, tc = pcall(function() return team.TeamColor end)
         if ok2 then info.teamColor = tc end
-        info.neutral   = false
+        info.neutral = false
         info.hasAnyTeam = true
     end
 
@@ -132,9 +128,7 @@ function TeamDetector.GetInfo(player)
     end
 
     local ok4, neutral = pcall(function() return player.Neutral end)
-    if ok4 and neutral ~= nil then
-        info.neutral = neutral
-    end
+    if ok4 and neutral ~= nil then info.neutral = neutral end
 
     local okA, attrTeam = pcall(function() return player:GetAttribute("Team") end)
     if okA and attrTeam then
@@ -163,49 +157,34 @@ function TeamDetector.IsTeammate(targetPlayer)
     if not Config.TeamDetection then return false end
     if not targetPlayer or targetPlayer == LocalPlayer then return false end
 
-    local me    = TeamDetector.GetInfo(LocalPlayer)
-    local them  = TeamDetector.GetInfo(targetPlayer)
+    local me = TeamDetector.GetInfo(LocalPlayer)
+    local them = TeamDetector.GetInfo(targetPlayer)
     if not me or not them then return false end
 
     if me.neutral or them.neutral then
-        if me.customTag and them.customTag and me.customTag == them.customTag then
-            return true
-        end
+        if me.customTag and them.customTag and me.customTag == them.customTag then return true end
         return false
     end
 
-    if me.team and them.team and me.team == them.team then
-        return true
-    end
-
-    if me.teamName and them.teamName and me.teamName == them.teamName then
-        return true
-    end
+    if me.team and them.team and me.team == them.team then return true end
+    if me.teamName and them.teamName and me.teamName == them.teamName then return true end
 
     if me.teamColor and them.teamColor then
         local ok, same = pcall(function() return me.teamColor == them.teamColor end)
-        if ok and same then
-            return true
-        end
+        if ok and same then return true end
     end
 
-    if me.customTag and them.customTag and me.customTag == them.customTag then
-        return true
-    end
-
+    if me.customTag and them.customTag and me.customTag == them.customTag then return true end
     return false
 end
 
 function TeamDetector.IsEnemy(targetPlayer)
     if not Config.TeamDetection then return true end
     if not targetPlayer or targetPlayer == LocalPlayer then return false end
-
-    local me   = TeamDetector.GetInfo(LocalPlayer)
+    local me = TeamDetector.GetInfo(LocalPlayer)
     local them = TeamDetector.GetInfo(targetPlayer)
     if not me or not them then return true end
-
     if me.neutral or them.neutral then return false end
-
     return not TeamDetector.IsTeammate(targetPlayer)
 end
 
@@ -253,7 +232,7 @@ local function playEmote(id)
 
     pcall(function()
         track.Priority = Enum.AnimationPriority.Action
-        track.Looped   = true
+        track.Looped = true
         track:Play()
     end)
 
@@ -272,10 +251,10 @@ end
 
 local function setVel(part, lin, ang)
     pcall(function()
-        part.AssemblyLinearVelocity  = lin
+        part.AssemblyLinearVelocity = lin
         part.AssemblyAngularVelocity = ang
-        part.Velocity                = lin
-        part.RotVelocity             = ang
+        part.Velocity = lin
+        part.RotVelocity = ang
     end)
 end
 
@@ -296,18 +275,31 @@ local function stopFling()
     flingActive = false
 end
 
+-- WALKING-SPEED-AWARE FLUNG DETECTION
 local function isTargetFlung(targetChar)
     if not targetChar then return false end
     local hrp = targetChar:FindFirstChild("HumanoidRootPart")
     if not hrp then return false end
+    local hum = targetChar:FindFirstChildWhichIsA("Humanoid")
+
+    -- Baseline: target's actual walk speed (default 16 if unknown)
+    local walkSpeed = 16
+    if hum then
+        local ok, ws = pcall(function() return hum.WalkSpeed end)
+        if ok and ws and ws > 0 then
+            walkSpeed = ws
+        end
+    end
+
+    local velThreshold = math.max(Config.LoopFlingVelThreshold, walkSpeed * Config.WalkSpeedMultVel)
+    local angThreshold = math.max(Config.LoopFlingAngThreshold, walkSpeed * Config.WalkSpeedMultAng)
 
     local lin = hrp.AssemblyLinearVelocity
     local ang = hrp.AssemblyAngularVelocity
 
-    return lin.Magnitude > Config.LoopFlingVelThreshold
-        or ang.Magnitude > Config.LoopFlingAngThreshold
-        or lin.Y > Config.LoopFlingVelThreshold
-        or lin.Y < -Config.LoopFlingVelThreshold
+    return lin.Magnitude > velThreshold
+        or ang.Magnitude > angThreshold
+        or math.abs(lin.Y) > velThreshold
 end
 
 -- ═══════════════════════════════════════════════════════════════
@@ -318,8 +310,8 @@ local function startNormalFling()
     if not Config.Armed then return end
 
     local char = LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-    local hum  = char and char:FindFirstChildWhichIsA("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildWhichIsA("Humanoid")
     if not (hrp and hum) then return end
 
     flingActive = true
@@ -344,7 +336,7 @@ local function startNormalFling()
                 if not (r and h) then break end
                 if Config.AutoStopOnDeath and h.Health <= 0 then break end
 
-                local dir  = h.MoveDirection
+                local dir = h.MoveDirection
                 flip = flip * -1
 
                 local sLin, sAng = getSpikeValues()
@@ -373,9 +365,7 @@ local function startNormalFling()
             end
         end)
 
-        if not ok then
-            warn("[FlingSuite] normal fling error:", err)
-        end
+        if not ok then warn("[FlingSuite] normal fling error:", err) end
 
         flingActive = false
         isSpike = false
@@ -390,7 +380,7 @@ local function startNormalFling()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- LOOP FLING — TEAM-FILTERED + SINGLE TARGET + HOLD UNTIL FLUNG
+-- LOOP FLING — GLUE-BACK + WALK-SPEED FLUNG DETECTION
 -- ═══════════════════════════════════════════════════════════════
 local function getValidTargets()
     local list = {}
@@ -403,7 +393,6 @@ local function getValidTargets()
 
             if hrp and hum and hum.Health > 0 then
                 if singleMode then
-                    -- Single target: match by USERNAME, bypass team filter entirely
                     if p.Name == Config.SelectedTarget then
                         table.insert(list, p)
                     end
@@ -429,7 +418,7 @@ local function startLoopFling()
     if not Config.Armed then return end
 
     local char = LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
 
     flingActive = true
@@ -467,6 +456,7 @@ local function startLoopFling()
                                     break
                                 end
 
+                                -- TP INSIDE target
                                 pcall(function()
                                     myHRP.CFrame = tHRP.CFrame
                                 end)
@@ -504,22 +494,30 @@ local function startLoopFling()
                                         end
                                     end
 
-                                    pcall(function()
-                                        r.CFrame = tr.CFrame
-                                    end)
+                                    -- TP to target
+                                    pcall(function() r.CFrame = tr.CFrame end)
 
+                                    -- SPIKE
                                     flip = flip * -1
-
                                     setVel(r,
                                         Vector3.new(sLin * flip, 0, sLin * flip),
                                         Vector3.new(sAng * flip, sAng * flip, sAng * flip)
                                     )
 
+                                    -- Wait for physics to apply spike
                                     RunService.RenderStepped:Wait()
 
-                                    if r then
-                                        setVel(r, Vector3.zero, Vector3.zero)
+                                    -- ★ GLUE-BACK — re-TP to target AFTER physics moved us
+                                    -- This eliminates the 60Hz strobe: we end every
+                                    -- iteration glued to target, not 1666 studs away.
+                                    local tc2 = target.Character
+                                    local tr2 = tc2 and tc2:FindFirstChild("HumanoidRootPart")
+                                    if tr2 and tr2.Parent then
+                                        pcall(function() r.CFrame = tr2.CFrame end)
                                     end
+
+                                    -- Zero our velocity (target already inherited momentum)
+                                    setVel(r, Vector3.zero, Vector3.zero)
                                 end
 
                                 isSpike = false
@@ -538,9 +536,7 @@ local function startLoopFling()
             end
         end)
 
-        if not ok then
-            warn("[FlingSuite] loop fling error:", err)
-        end
+        if not ok then warn("[FlingSuite] loop fling error:", err) end
 
         flingActive = false
         isSpike = false
@@ -567,7 +563,6 @@ local function toggleFling()
         return
     end
 
-    -- Single Target mode works INDEPENDENTLY of Loop toggle
     local useLoop = Config.LoopFling or (Config.SingleTargetLoop and Config.SelectedTarget ~= "")
 
     if useLoop then
@@ -578,7 +573,7 @@ local function toggleFling()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- TOUCH FLING (team-filtered)
+-- TOUCH FLING
 -- ═══════════════════════════════════════════════════════════════
 local touchDebounce = {}
 local touchConn = nil
@@ -614,7 +609,7 @@ local function bindTouch()
         touchConn = nil
     end
     local char = LocalPlayer.Character
-    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
     touchConn = hrp.Touched:Connect(onTouch)
 end
@@ -626,7 +621,7 @@ local function setAntiFling(state)
     antiFlingEnabled = state
     if state then
         local char = LocalPlayer.Character
-        local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if hrp then lastSafeCFrame = hrp.CFrame end
 
         untrack("antiFlingLoop")
@@ -649,7 +644,7 @@ local function setAntiFling(state)
                            or vel.Y < -500
 
             if isFlinged then
-                r.AssemblyLinearVelocity  = Vector3.zero
+                r.AssemblyLinearVelocity = Vector3.zero
                 r.AssemblyAngularVelocity = Vector3.zero
                 if lastSafeCFrame then r.CFrame = lastSafeCFrame end
 
@@ -725,7 +720,7 @@ local function setGod(state)
         local conn = RunService.Heartbeat:Connect(function()
             if not godEnabled then return end
             local char = LocalPlayer.Character
-            local hum  = char and char:FindFirstChildWhichIsA("Humanoid")
+            local hum = char and char:FindFirstChildWhichIsA("Humanoid")
             if hum then pcall(function() hum.Health = 100 end) end
         end)
         track("godLoop", conn)
@@ -758,7 +753,7 @@ corner.Parent = Main
 local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, 0, 0, 34)
 Title.BackgroundTransparency = 1
-Title.Text = "FLING SUITE v4.7"
+Title.Text = "FLING SUITE v4.8"
 Title.TextColor3 = Color3.fromRGB(255, 70, 70)
 Title.Font = Enum.Font.GothamBlack
 Title.TextSize = 18
@@ -839,13 +834,13 @@ local function makeRigBtn(text, xPos, mode)
 end
 
 local AutoBtn = makeRigBtn("AUTO", 0, "Auto")
-local R6Btn   = makeRigBtn("R6", 100, "R6")
-local R15Btn  = makeRigBtn("R15", 200, "R15")
+local R6Btn = makeRigBtn("R6", 100, "R6")
+local R15Btn = makeRigBtn("R15", 200, "R15")
 
 local function refreshRig()
     AutoBtn.BackgroundColor3 = (Config.RigMode == "Auto") and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
-    R6Btn.BackgroundColor3   = (Config.RigMode == "R6")   and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
-    R15Btn.BackgroundColor3  = (Config.RigMode == "R15")  and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
+    R6Btn.BackgroundColor3 = (Config.RigMode == "R6") and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
+    R15Btn.BackgroundColor3 = (Config.RigMode == "R15") and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
     updateStatus()
 end
 AutoBtn.MouseButton1Click:Connect(function() Config.RigMode = "Auto"; refreshRig() end)
@@ -885,11 +880,11 @@ local DspBtn = makeModeBtn("DESPAWN", 200, "Despawn")
 
 local function refreshMode()
     OrbBtn.BackgroundColor3 = (Config.FlingMode == "Orbital") and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(40, 45, 55)
-    SltBtn.BackgroundColor3 = (Config.FlingMode == "Slight")  and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(40, 45, 55)
+    SltBtn.BackgroundColor3 = (Config.FlingMode == "Slight") and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(40, 45, 55)
     DspBtn.BackgroundColor3 = (Config.FlingMode == "Despawn") and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(40, 45, 55)
 end
 OrbBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Orbital"; refreshMode() end)
-SltBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Slight";  refreshMode() end)
+SltBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Slight"; refreshMode() end)
 DspBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Despawn"; refreshMode() end)
 
 local EmoteLabel = Instance.new("TextLabel")
@@ -1082,7 +1077,7 @@ local LoopInfo = Instance.new("TextLabel")
 LoopInfo.Size = UDim2.new(1, -20, 0, 40)
 LoopInfo.Position = UDim2.new(0, 10, 0, 536)
 LoopInfo.BackgroundTransparency = 1
-LoopInfo.Text = "Team Detect ON: skips teammates via Team/TeamColor/Neutral.\nSingle Target ON: ignores team filter — pick anyone, they get flung."
+LoopInfo.Text = "v4.8: glued to target after every spike (no strobe).\nFlung detection now scales with target's walk speed."
 LoopInfo.TextColor3 = Color3.fromRGB(120, 130, 145)
 LoopInfo.Font = Enum.Font.Gotham
 LoopInfo.TextSize = 9
@@ -1146,9 +1141,8 @@ TargetListLayout.Padding = UDim.new(0, 2)
 TargetListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 TargetListLayout.Parent = TargetListFrame
 
--- Build display label for a player — USERNAME primary, display name secondary
 local function playerLabel(p)
-    local base = p.Name -- USERNAME (matches Config.SelectedTarget)
+    local base = p.Name
     if p.DisplayName and p.DisplayName ~= "" and p.DisplayName ~= p.Name then
         base = base .. "  (" .. p.DisplayName .. ")"
     end
@@ -1182,7 +1176,6 @@ local function refreshTargetList()
         updateStatus()
     end)
 
-    -- ALL players in server (teammates included), sorted by username
     local sorted = {}
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer then
@@ -1205,7 +1198,7 @@ local function refreshTargetList()
         btn.TextXAlignment = Enum.TextXAlignment.Left
         btn.Parent = TargetListFrame
         btn.MouseButton1Click:Connect(function()
-            Config.SelectedTarget = p.Name  -- stored as USERNAME
+            Config.SelectedTarget = p.Name
             TargetDropdownBtn.Text = "Target: " .. p.Name
             TargetListFrame.Visible = false
             updateStatus()
@@ -1293,4 +1286,4 @@ _G.FlingSuite_Cleanup = function()
     end
 end
 
-print("[FlingSuite v4.7] Loaded. Target list = usernames, all players, teammates included.")
+print("[FlingSuite v4.8] Loaded. Glue-back + walk-speed flung detection.")
