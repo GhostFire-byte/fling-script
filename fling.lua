@@ -1,7 +1,8 @@
 --╔══════════════════════════════════════════════════════════════╗
---║  FLING SUITE v4.1 — Emote Fling Mechanism (patched)          ║
---║  R6/R15 + manual toggle + Orbital/Slight/Despawn             ║
---║  Stop-death fix: CFrame restore + no PlatformStand churn     ║
+--║  FLING SUITE v4.2 — Emote Fling + Player-Cycle Loop           ║
+--║  Stop: zero velocity, stay put (no teleport back)             ║
+--║  Loop: teleport to each player, fling them, next              ║
+--║  R6/R15 + Orbital/Slight/Despawn                              ║
 --║  killywilliy build                                            ║
 --╚══════════════════════════════════════════════════════════════╝
 
@@ -24,12 +25,18 @@ local Config = {
     Speed          = 16,
     Power          = 1.0,
     TouchFling     = false,
-    LoopFling      = true,
+    LoopFling      = false,        -- ON = auto-cycle through players
     AutoStopOnDeath = true,
     UseEmote       = true,
     EmoteId        = "133566007754001",
     ToggleKey      = Enum.KeyCode.X,
     FireKey        = Enum.KeyCode.T,
+    -- Loop timings
+    LoopTeleportDelay  = 0.05,   -- wait after teleport before spike
+    LoopSpikeDuration  = 0.12,   -- how long to spike each target
+    LoopPlayerDelay    = 0.15,   -- pause between targets
+    LoopCycleDelay     = 0.5,    -- pause between full cycles
+    LoopTeleportOffset = 3,      -- studs to offset from target
 }
 
 local ModeValues = {
@@ -38,7 +45,6 @@ local ModeValues = {
     Despawn = { linear = 500000, angular = 50000 },
 }
 
--- R15 gets a small power bump — more parts, more joint damping
 local RigPowerMul = {
     R6  = 1.0,
     R15 = 1.2,
@@ -66,9 +72,6 @@ local isSpike          = false
 local lastFire         = 0
 local FIRE_COOLDOWN    = 0.5
 local FLING_TIMEOUT    = 300
-
--- CRITICAL: saved CFrame — restore on stop to prevent drift death
-local flingStartCFrame = nil
 
 local antiFlingEnabled = false
 local lastSafeCFrame   = nil
@@ -107,7 +110,7 @@ local function resolveRig()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- ANIMATION (emote lock — keeps Humanoid in Action state)
+-- ANIMATION (emote lock)
 -- ═══════════════════════════════════════════════════════════════
 local function playEmote(id)
     local char = LocalPlayer.Character
@@ -130,7 +133,7 @@ local function playEmote(id)
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- FLING CORE
+-- FLING CORE HELPERS
 -- ═══════════════════════════════════════════════════════════════
 local function getSpikeValues()
     local m = ModeValues[Config.FlingMode] or ModeValues.Orbital
@@ -148,11 +151,31 @@ local function setVel(part, lin, ang)
     end)
 end
 
+-- CLEAN STOP: zero velocity, stay exactly where you are
+local function cleanStop()
+    local c = LocalPlayer.Character
+    local r = c and c:FindFirstChild("HumanoidRootPart")
+    local h = c and c:FindFirstChildWhichIsA("Humanoid")
+
+    if r then
+        setVel(r, Vector3.zero, Vector3.zero)
+    end
+    if h then
+        pcall(function()
+            h.PlatformStand = false
+            h.Sit = false
+        end)
+    end
+end
+
 local function stopFling()
     flingActive = false
 end
 
-local function startFling()
+-- ═══════════════════════════════════════════════════════════════
+-- NORMAL FLING (touch-based, self-spike)
+-- ═══════════════════════════════════════════════════════════════
+local function startNormalFling()
     if flingActive then return end
     if not Config.Armed then return end
 
@@ -160,15 +183,6 @@ local function startFling()
     local hrp  = char and char:FindFirstChild("HumanoidRootPart")
     local hum  = char and char:FindFirstChildWhichIsA("Humanoid")
     if not (hrp and hum) then return end
-
-    -- Safety: refuse to start if falling (saved CFrame would be bad)
-    if hrp.AssemblyLinearVelocity.Y < -50 then
-        warn("[FlingSuite] Refusing to start while falling — land first.")
-        return
-    end
-
-    -- CRITICAL FIX: save position at start
-    flingStartCFrame = hrp.CFrame
 
     flingActive = true
 
@@ -198,18 +212,15 @@ local function startFling()
                 local sLin, sAng = getSpikeValues()
                 isSpike = true
 
-                -- SPIKE: linear + angular, flip-alternated
                 setVel(r,
                     Vector3.new(sLin * flip, 0, sLin * flip),
                     Vector3.new(sAng * flip, sAng * flip, sAng * flip)
                 )
 
-                -- physics processes the spike on next frame
                 RunService.RenderStepped:Wait()
 
                 if not flingActive then break end
 
-                -- RESTORE to walk speed
                 if dir.Magnitude > 0 then
                     local spd = Config.Speed
                     setVel(r,
@@ -225,10 +236,9 @@ local function startFling()
         end)
 
         if not ok then
-            warn("[FlingSuite] fling loop error:", err)
+            warn("[FlingSuite] normal fling error:", err)
         end
 
-        -- ═══ CLEANUP — the stop-death fix ═══
         flingActive = false
         isSpike = false
 
@@ -237,34 +247,145 @@ local function startFling()
             flingTrack = nil
         end
 
-        local c = LocalPlayer.Character
-        local r = c and c:FindFirstChild("HumanoidRootPart")
-        local h = c and c:FindFirstChildWhichIsA("Humanoid")
-
-        if r then
-            setVel(r, Vector3.zero, Vector3.zero)
-            -- CRITICAL FIX: teleport back to exact start CFrame
-            if flingStartCFrame then
-                pcall(function()
-                    r.CFrame = flingStartCFrame
-                end)
-            end
-        end
-
-        if h then
-            pcall(function()
-                h.PlatformStand = false
-                if h.Health <= 0 then
-                    -- if we somehow took damage, don't make it worse
-                    h.Health = math.max(h.Health, 1)
-                end
-            end)
-        end
-
-        flingStartCFrame = nil
+        -- CLEAN STOP — just zero velocity, stay put
+        cleanStop()
     end)
 end
 
+-- ═══════════════════════════════════════════════════════════════
+-- LOOP FLING — teleport cycle through players
+-- ═══════════════════════════════════════════════════════════════
+local function getValidTargets()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+            local hum = p.Character:FindFirstChildWhichIsA("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                table.insert(list, p)
+            end
+        end
+    end
+    return list
+end
+
+local function startLoopFling()
+    if flingActive then return end
+    if not Config.Armed then return end
+
+    local char = LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    flingActive = true
+
+    if Config.UseEmote and Config.EmoteId and Config.EmoteId ~= "" then
+        flingTrack = playEmote(Config.EmoteId)
+    end
+
+    flingThread = task.spawn(function()
+        local timeout = tick() + FLING_TIMEOUT
+
+        local ok, err = pcall(function()
+            while flingActive do
+                if tick() > timeout then break end
+
+                local targets = getValidTargets()
+
+                if #targets == 0 then
+                    task.wait(0.5)
+                else
+                    for _, target in ipairs(targets) do
+                        if not flingActive then break end
+
+                        local tChar = target.Character
+                        local tHRP = tChar and tChar:FindFirstChild("HumanoidRootPart")
+                        local tHum = tChar and tChar:FindFirstChildWhichIsA("Humanoid")
+
+                        if tHRP and tHum and tHum.Health > 0 then
+                            local myChar = LocalPlayer.Character
+                            local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+                            local myHum = myChar and myChar:FindFirstChildWhichIsA("Humanoid")
+
+                            if myHRP and myHum then
+                                if Config.AutoStopOnDeath and myHum.Health <= 0 then
+                                    break
+                                end
+
+                                -- 1. Teleport next to target
+                                pcall(function()
+                                    myHRP.CFrame = tHRP.CFrame * CFrame.new(Config.LoopTeleportOffset, 0, 0)
+                                end)
+
+                                task.wait(Config.LoopTeleportDelay)
+
+                                if not flingActive then break end
+
+                                -- 2. Spike to fling them
+                                local sLin, sAng = getSpikeValues()
+                                local spikeEnd = tick() + Config.LoopSpikeDuration
+                                local flip = 1
+
+                                isSpike = true
+
+                                while tick() < spikeEnd and flingActive do
+                                    RunService.Heartbeat:Wait()
+
+                                    local c = LocalPlayer.Character
+                                    local r = c and c:FindFirstChild("HumanoidRootPart")
+                                    if not r then break end
+
+                                    flip = flip * -1
+
+                                    setVel(r,
+                                        Vector3.new(sLin * flip, 0, sLin * flip),
+                                        Vector3.new(sAng * flip, sAng * flip, sAng * flip)
+                                    )
+
+                                    RunService.RenderStepped:Wait()
+
+                                    if r then
+                                        setVel(r, Vector3.zero, Vector3.zero)
+                                    end
+                                end
+
+                                isSpike = false
+
+                                -- 3. Settle
+                                local c = LocalPlayer.Character
+                                local r = c and c:FindFirstChild("HumanoidRootPart")
+                                if r then setVel(r, Vector3.zero, Vector3.zero) end
+
+                                task.wait(Config.LoopPlayerDelay)
+                            end
+                        end
+                    end
+
+                    task.wait(Config.LoopCycleDelay)
+                end
+            end
+        end)
+
+        if not ok then
+            warn("[FlingSuite] loop fling error:", err)
+        end
+
+        flingActive = false
+        isSpike = false
+
+        if flingTrack then
+            pcall(function() flingTrack:Stop() end)
+            flingTrack = nil
+        end
+
+        -- CLEAN STOP — just zero velocity, stay put
+        cleanStop()
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- TOGGLE / DISPATCH
+-- ═══════════════════════════════════════════════════════════════
 local function toggleFling()
     local now = tick()
     if now - lastFire < FIRE_COOLDOWN then return end
@@ -272,13 +393,18 @@ local function toggleFling()
 
     if flingActive then
         stopFling()
+        return
+    end
+
+    if Config.LoopFling then
+        startLoopFling()
     else
-        startFling()
+        startNormalFling()
     end
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- TOUCH FLING
+-- TOUCH FLING (only when Loop is OFF)
 -- ═══════════════════════════════════════════════════════════════
 local touchDebounce = {}
 local touchConn = nil
@@ -286,6 +412,7 @@ local touchConn = nil
 local function onTouch(hit)
     if not Config.TouchFling then return end
     if not Config.Armed then return end
+    if Config.LoopFling then return end  -- loop mode handles everyone
 
     local model = hit:FindFirstAncestorOfClass("Model")
     if not model then return end
@@ -298,12 +425,7 @@ local function onTouch(hit)
     touchDebounce[target] = now
 
     if not flingActive then
-        startFling()
-        if not Config.LoopFling then
-            task.delay(0.3, function()
-                if flingActive then stopFling() end
-            end)
-        end
+        startNormalFling()
     end
 end
 
@@ -319,7 +441,7 @@ local function bindTouch()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- ANTI-FLING (defense)
+-- ANTI-FLING
 -- ═══════════════════════════════════════════════════════════════
 local function setAntiFling(state)
     antiFlingEnabled = state
@@ -331,7 +453,7 @@ local function setAntiFling(state)
         untrack("antiFlingLoop")
         local conn = RunService.Stepped:Connect(function()
             if not antiFlingEnabled then return end
-            if isSpike then return end  -- don't cancel our own fling
+            if isSpike then return end
 
             local c = LocalPlayer.Character
             local r = c and c:FindFirstChild("HumanoidRootPart")
@@ -443,7 +565,7 @@ ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local Main = Instance.new("Frame")
-Main.Size = UDim2.new(0, 320, 0, 500)
+Main.Size = UDim2.new(0, 320, 0, 530)
 Main.Position = UDim2.new(0, 20, 0, 20)
 Main.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
 Main.BorderSizePixel = 0
@@ -457,7 +579,7 @@ corner.Parent = Main
 local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, 0, 0, 34)
 Title.BackgroundTransparency = 1
-Title.Text = "FLING SUITE v4.1"
+Title.Text = "FLING SUITE v4.2"
 Title.TextColor3 = Color3.fromRGB(255, 70, 70)
 Title.Font = Enum.Font.GothamBlack
 Title.TextSize = 18
@@ -481,6 +603,7 @@ local function updateStatus()
         resolveRig())
 end
 
+-- Rig buttons
 local function makeRigBtn(text, xPos, mode)
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(0, 96, 0, 28)
@@ -511,6 +634,7 @@ AutoBtn.MouseButton1Click:Connect(function() Config.RigMode = "Auto"; refreshRig
 R6Btn.MouseButton1Click:Connect(function() Config.RigMode = "R6"; refreshRig() end)
 R15Btn.MouseButton1Click:Connect(function() Config.RigMode = "R15"; refreshRig() end)
 
+-- Mode buttons
 local ModeLabel = Instance.new("TextLabel")
 ModeLabel.Size = UDim2.new(1, -20, 0, 16)
 ModeLabel.Position = UDim2.new(0, 10, 0, 96)
@@ -551,6 +675,7 @@ OrbBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Orbital"; refres
 SltBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Slight";  refreshMode() end)
 DspBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Despawn"; refreshMode() end)
 
+-- Emote
 local EmoteLabel = Instance.new("TextLabel")
 EmoteLabel.Size = UDim2.new(1, -20, 0, 16)
 EmoteLabel.Position = UDim2.new(0, 10, 0, 150)
@@ -644,6 +769,7 @@ StopBtn.MouseButton1Click:Connect(function()
     updateStatus()
 end)
 
+-- Speed
 local SpeedLabel = Instance.new("TextLabel")
 SpeedLabel.Size = UDim2.new(1, -20, 0, 16)
 SpeedLabel.Position = UDim2.new(0, 10, 0, 322)
@@ -676,6 +802,7 @@ SpeedBtn.MouseButton1Click:Connect(function()
     SpeedLabel.Text = "Walk Speed: " .. Config.Speed
 end)
 
+-- Power
 local PowerLabel = Instance.new("TextLabel")
 PowerLabel.Size = UDim2.new(1, -20, 0, 16)
 PowerLabel.Position = UDim2.new(0, 10, 0, 370)
@@ -730,9 +857,22 @@ local function makeToggle(text, xPos, yPos, getState, setState)
 end
 
 makeToggle("Touch", 0, 422, function() return Config.TouchFling end, function(v) Config.TouchFling = v end)
-makeToggle("Loop", 155, 422, function() return Config.LoopFling end, function(v) Config.LoopFling = v end)
+makeToggle("Loop (auto-cycle)", 155, 422, function() return Config.LoopFling end, function(v) Config.LoopFling = v end)
 makeToggle("Anti-Fling", 0, 452, function() return antiFlingEnabled end, function(v) setAntiFling(v) end)
 makeToggle("NoClip", 155, 452, function() return noClipEnabled end, function(v) setNoClip(v) end)
+
+-- Loop info label
+local LoopInfo = Instance.new("TextLabel")
+LoopInfo.Size = UDim2.new(1, -20, 0, 30)
+LoopInfo.Position = UDim2.new(0, 10, 0, 486)
+LoopInfo.BackgroundTransparency = 1
+LoopInfo.Text = "Loop ON: T cycles through all players, teleporting to each and flinging them."
+LoopInfo.TextColor3 = Color3.fromRGB(120, 130, 145)
+LoopInfo.Font = Enum.Font.Gotham
+LoopInfo.TextSize = 9
+LoopInfo.TextWrapped = true
+LoopInfo.TextXAlignment = Enum.TextXAlignment.Left
+LoopInfo.Parent = Main
 
 -- ═══════════════════════════════════════════════════════════════
 -- KEYBINDS
@@ -756,7 +896,6 @@ end))
 -- ═══════════════════════════════════════════════════════════════
 track("charAdded", LocalPlayer.CharacterAdded:Connect(function()
     flingActive = false
-    flingStartCFrame = nil
     if flingTrack then pcall(function() flingTrack:Stop() end); flingTrack = nil end
     task.wait(0.4)
     bindTouch()
@@ -775,7 +914,6 @@ updateStatus()
 -- ═══════════════════════════════════════════════════════════════
 _G.FlingSuite_Cleanup = function()
     flingActive = false
-    flingStartCFrame = nil
     if flingTrack then pcall(function() flingTrack:Stop() end) end
     for name, _ in pairs(connections) do untrack(name) end
     if touchConn then pcall(function() touchConn:Disconnect() end) end
@@ -784,4 +922,4 @@ _G.FlingSuite_Cleanup = function()
     end
 end
 
-print("[FlingSuite v4.1] Loaded. X = arm, T = fire.")
+print("[FlingSuite v4.2] Loaded. X = arm, T = fire. Loop = auto-cycle.")
