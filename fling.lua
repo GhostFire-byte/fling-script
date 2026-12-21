@@ -1,11 +1,10 @@
 --╔══════════════════════════════════════════════════════════════╗
---║  FLING SUITE v4.0 — Emote Fling Mechanism                    ║
+--║  FLING SUITE v4.1 — Emote Fling Mechanism (patched)          ║
 --║  R6/R15 + manual toggle + Orbital/Slight/Despawn             ║
---║  Standalone (no external UI library)                         ║
+--║  Stop-death fix: CFrame restore + no PlatformStand churn     ║
 --║  killywilliy build                                            ║
 --╚══════════════════════════════════════════════════════════════╝
 
--- Cleanup previous instance
 if _G.FlingSuite_Cleanup then
     pcall(_G.FlingSuite_Cleanup)
 end
@@ -22,13 +21,13 @@ local Config = {
     RigMode        = "Auto",       -- "Auto" | "R6" | "R15"
     FlingMode      = "Orbital",    -- "Orbital" | "Slight" | "Despawn"
     Armed          = false,
-    Speed          = 16,           -- walk speed between spikes
-    Power          = 1.0,          -- multiplier 0.1 - 3.0
+    Speed          = 16,
+    Power          = 1.0,
     TouchFling     = false,
     LoopFling      = true,
     AutoStopOnDeath = true,
     UseEmote       = true,
-    EmoteId        = "133566007754001",  -- Dropkick
+    EmoteId        = "133566007754001",
     ToggleKey      = Enum.KeyCode.X,
     FireKey        = Enum.KeyCode.T,
 }
@@ -39,8 +38,14 @@ local ModeValues = {
     Despawn = { linear = 500000, angular = 50000 },
 }
 
+-- R15 gets a small power bump — more parts, more joint damping
+local RigPowerMul = {
+    R6  = 1.0,
+    R15 = 1.2,
+}
+
 local PresetAnimations = {
-    ["Dropkick"]            = "133566007754001",
+    ["Dropkick"]             = "133566007754001",
     ["Dropkicking [TRENDY]"] = "90717656419568",
     ["Tenna Kick"]           = "118139885865308",
     ["MMA Kick"]             = "88347541858075",
@@ -54,20 +59,22 @@ local PresetNames = { "Dropkick", "Dropkicking [TRENDY]", "Tenna Kick", "MMA Kic
 -- ═══════════════════════════════════════════════════════════════
 -- STATE
 -- ═══════════════════════════════════════════════════════════════
-local flingActive   = false
-local flingTrack    = nil
-local flingThread   = nil
-local isSpike       = false
-local lastFire      = 0
-local FIRE_COOLDOWN = 0.5
-local FLING_TIMEOUT = 300
+local flingActive      = false
+local flingTrack       = nil
+local flingThread      = nil
+local isSpike          = false
+local lastFire         = 0
+local FIRE_COOLDOWN    = 0.5
+local FLING_TIMEOUT    = 300
+
+-- CRITICAL: saved CFrame — restore on stop to prevent drift death
+local flingStartCFrame = nil
 
 local antiFlingEnabled = false
 local lastSafeCFrame   = nil
 local noClipEnabled    = false
 local noClipStates     = setmetatable({}, {__mode = "k"})
 local godEnabled       = false
-local savedSafeSpot    = nil
 
 local connections = {}
 local function track(name, conn)
@@ -100,7 +107,7 @@ local function resolveRig()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- ANIMATION (emote lock)
+-- ANIMATION (emote lock — keeps Humanoid in Action state)
 -- ═══════════════════════════════════════════════════════════════
 local function playEmote(id)
     local char = LocalPlayer.Character
@@ -127,14 +134,22 @@ end
 -- ═══════════════════════════════════════════════════════════════
 local function getSpikeValues()
     local m = ModeValues[Config.FlingMode] or ModeValues.Orbital
-    return m.linear * Config.Power, m.angular * Config.Power
+    local rigMul = RigPowerMul[resolveRig()] or 1.0
+    local total = Config.Power * rigMul
+    return m.linear * total, m.angular * total
 end
 
 local function setVel(part, lin, ang)
     pcall(function()
         part.AssemblyLinearVelocity  = lin
         part.AssemblyAngularVelocity = ang
+        part.Velocity                = lin
+        part.RotVelocity             = ang
     end)
+end
+
+local function stopFling()
+    flingActive = false
 end
 
 local function startFling()
@@ -146,13 +161,20 @@ local function startFling()
     local hum  = char and char:FindFirstChildWhichIsA("Humanoid")
     if not (hrp and hum) then return end
 
+    -- Safety: refuse to start if falling (saved CFrame would be bad)
+    if hrp.AssemblyLinearVelocity.Y < -50 then
+        warn("[FlingSuite] Refusing to start while falling — land first.")
+        return
+    end
+
+    -- CRITICAL FIX: save position at start
+    flingStartCFrame = hrp.CFrame
+
     flingActive = true
 
     if Config.UseEmote and Config.EmoteId and Config.EmoteId ~= "" then
         flingTrack = playEmote(Config.EmoteId)
     end
-
-    local isR15 = (resolveRig() == "R15")
 
     flingThread = task.spawn(function()
         local flip = 1
@@ -174,20 +196,15 @@ local function startFling()
                 flip = flip * -1
 
                 local sLin, sAng = getSpikeValues()
-
                 isSpike = true
 
-                if isR15 then
-                    pcall(function() h.PlatformStand = true end)
-                end
-
-                -- SPIKE: linear + angular, both flip-alternated
+                -- SPIKE: linear + angular, flip-alternated
                 setVel(r,
                     Vector3.new(sLin * flip, 0, sLin * flip),
                     Vector3.new(sAng * flip, sAng * flip, sAng * flip)
                 )
 
-                -- let physics process the spike
+                -- physics processes the spike on next frame
                 RunService.RenderStepped:Wait()
 
                 if not flingActive then break end
@@ -203,10 +220,6 @@ local function startFling()
                     setVel(r, Vector3.new(0, -2, 0), Vector3.zero)
                 end
 
-                if isR15 then
-                    pcall(function() h.PlatformStand = false end)
-                end
-
                 isSpike = false
             end
         end)
@@ -215,7 +228,7 @@ local function startFling()
             warn("[FlingSuite] fling loop error:", err)
         end
 
-        -- cleanup
+        -- ═══ CLEANUP — the stop-death fix ═══
         flingActive = false
         isSpike = false
 
@@ -227,17 +240,29 @@ local function startFling()
         local c = LocalPlayer.Character
         local r = c and c:FindFirstChild("HumanoidRootPart")
         local h = c and c:FindFirstChildWhichIsA("Humanoid")
+
         if r then
             setVel(r, Vector3.zero, Vector3.zero)
+            -- CRITICAL FIX: teleport back to exact start CFrame
+            if flingStartCFrame then
+                pcall(function()
+                    r.CFrame = flingStartCFrame
+                end)
+            end
         end
-        if h then
-            pcall(function() h.PlatformStand = false end)
-        end
-    end)
-end
 
-local function stopFling()
-    flingActive = false
+        if h then
+            pcall(function()
+                h.PlatformStand = false
+                if h.Health <= 0 then
+                    -- if we somehow took damage, don't make it worse
+                    h.Health = math.max(h.Health, 1)
+                end
+            end)
+        end
+
+        flingStartCFrame = nil
+    end)
 end
 
 local function toggleFling()
@@ -354,11 +379,9 @@ local function hookNoClip(char)
             noClipStates[part] = part.CanCollide
         end
     end
-    if noClipEnabled then
-        for part in pairs(noClipStates) do
-            if part and part.Parent then
-                pcall(function() part.CanCollide = false end)
-            end
+    for part in pairs(noClipStates) do
+        if part and part.Parent then
+            pcall(function() part.CanCollide = false end)
         end
     end
 end
@@ -434,7 +457,7 @@ corner.Parent = Main
 local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, 0, 0, 34)
 Title.BackgroundTransparency = 1
-Title.Text = "FLING SUITE v4"
+Title.Text = "FLING SUITE v4.1"
 Title.TextColor3 = Color3.fromRGB(255, 70, 70)
 Title.Font = Enum.Font.GothamBlack
 Title.TextSize = 18
@@ -458,7 +481,6 @@ local function updateStatus()
         resolveRig())
 end
 
--- Rig buttons
 local function makeRigBtn(text, xPos, mode)
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(0, 96, 0, 28)
@@ -489,7 +511,6 @@ AutoBtn.MouseButton1Click:Connect(function() Config.RigMode = "Auto"; refreshRig
 R6Btn.MouseButton1Click:Connect(function() Config.RigMode = "R6"; refreshRig() end)
 R15Btn.MouseButton1Click:Connect(function() Config.RigMode = "R15"; refreshRig() end)
 
--- Mode buttons
 local ModeLabel = Instance.new("TextLabel")
 ModeLabel.Size = UDim2.new(1, -20, 0, 16)
 ModeLabel.Position = UDim2.new(0, 10, 0, 96)
@@ -530,7 +551,6 @@ OrbBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Orbital"; refres
 SltBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Slight";  refreshMode() end)
 DspBtn.MouseButton1Click:Connect(function() Config.FlingMode = "Despawn"; refreshMode() end)
 
--- Emote cycle button
 local EmoteLabel = Instance.new("TextLabel")
 EmoteLabel.Size = UDim2.new(1, -20, 0, 16)
 EmoteLabel.Position = UDim2.new(0, 10, 0, 150)
@@ -552,7 +572,7 @@ EmoteBtn.Size = UDim2.new(1, -20, 0, 28)
 EmoteBtn.Position = UDim2.new(0, 10, 0, 168)
 EmoteBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
 EmoteBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-EmoteBtn.Text = PresetNames[emoteIndex] .. " (click to cycle)"
+EmoteBtn.Text = PresetNames[emoteIndex] .. " (cycle)"
 EmoteBtn.Font = Enum.Font.Gotham
 EmoteBtn.TextSize = 12
 EmoteBtn.Parent = Main
@@ -564,10 +584,9 @@ EmoteBtn.MouseButton1Click:Connect(function()
     emoteIndex = emoteIndex % #PresetNames + 1
     local name = PresetNames[emoteIndex]
     Config.EmoteId = PresetAnimations[name]
-    EmoteBtn.Text = name .. " (click to cycle)"
+    EmoteBtn.Text = name .. " (cycle)"
 end)
 
--- Custom ID
 local CustomBox = Instance.new("TextBox")
 CustomBox.Size = UDim2.new(1, -20, 0, 26)
 CustomBox.Position = UDim2.new(0, 10, 0, 200)
@@ -583,12 +602,9 @@ cbc.Parent = CustomBox
 
 CustomBox.FocusLost:Connect(function()
     local txt = CustomBox.Text:match("%d+")
-    if txt and txt ~= "" then
-        Config.EmoteId = txt
-    end
+    if txt and txt ~= "" then Config.EmoteId = txt end
 end)
 
--- Arm button (big)
 local ArmBtn = Instance.new("TextButton")
 ArmBtn.Size = UDim2.new(1, -20, 0, 42)
 ArmBtn.Position = UDim2.new(0, 10, 0, 234)
@@ -610,7 +626,6 @@ ArmBtn.MouseButton1Click:Connect(function()
     updateStatus()
 end)
 
--- Stop button
 local StopBtn = Instance.new("TextButton")
 StopBtn.Size = UDim2.new(1, -20, 0, 34)
 StopBtn.Position = UDim2.new(0, 10, 0, 282)
@@ -629,7 +644,6 @@ StopBtn.MouseButton1Click:Connect(function()
     updateStatus()
 end)
 
--- Speed slider
 local SpeedLabel = Instance.new("TextLabel")
 SpeedLabel.Size = UDim2.new(1, -20, 0, 16)
 SpeedLabel.Position = UDim2.new(0, 10, 0, 322)
@@ -662,7 +676,6 @@ SpeedBtn.MouseButton1Click:Connect(function()
     SpeedLabel.Text = "Walk Speed: " .. Config.Speed
 end)
 
--- Power slider
 local PowerLabel = Instance.new("TextLabel")
 PowerLabel.Size = UDim2.new(1, -20, 0, 16)
 PowerLabel.Position = UDim2.new(0, 10, 0, 370)
@@ -695,7 +708,6 @@ PowerBtn.MouseButton1Click:Connect(function()
     PowerLabel.Text = string.format("Power: %.1fx", Config.Power)
 end)
 
--- Toggle row: touch + loop
 local function makeToggle(text, xPos, yPos, getState, setState)
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(0, 145, 0, 26)
@@ -744,6 +756,7 @@ end))
 -- ═══════════════════════════════════════════════════════════════
 track("charAdded", LocalPlayer.CharacterAdded:Connect(function()
     flingActive = false
+    flingStartCFrame = nil
     if flingTrack then pcall(function() flingTrack:Stop() end); flingTrack = nil end
     task.wait(0.4)
     bindTouch()
@@ -762,6 +775,7 @@ updateStatus()
 -- ═══════════════════════════════════════════════════════════════
 _G.FlingSuite_Cleanup = function()
     flingActive = false
+    flingStartCFrame = nil
     if flingTrack then pcall(function() flingTrack:Stop() end) end
     for name, _ in pairs(connections) do untrack(name) end
     if touchConn then pcall(function() touchConn:Disconnect() end) end
@@ -770,4 +784,4 @@ _G.FlingSuite_Cleanup = function()
     end
 end
 
-print("[FlingSuite v4] Loaded. Armed with X, fire with T.")
+print("[FlingSuite v4.1] Loaded. X = arm, T = fire.")
