@@ -1,6 +1,8 @@
 --╔══════════════════════════════════════════════════════════════╗
---║  FLING SUITE v4.6                                            ║
+--║  FLING SUITE v4.7                                            ║
 --║  Team Detection + Hold-Until-Flung + Single Target Dropdown  ║
+--║  Target list: username-first, all players, teammates OK      ║
+--║  Single Target works without Loop toggle                     ║
 --║  killywilliy build                                            ║
 --╚══════════════════════════════════════════════════════════════╝
 
@@ -30,13 +32,10 @@ local Config = {
     EmoteId        = "133566007754001",
     ToggleKey      = Enum.KeyCode.X,
     FireKey        = Enum.KeyCode.T,
-    -- Team detection
     TeamDetection   = true,
     FlingTeammates  = false,
-    -- Single target
     SelectedTarget   = "",
     SingleTargetLoop = false,
-    -- Loop timings
     LoopTeleportDelay    = 0.03,
     LoopSpikeDuration    = 0.5,
     LoopPlayerDelay      = 0.12,
@@ -404,6 +403,7 @@ local function getValidTargets()
 
             if hrp and hum and hum.Health > 0 then
                 if singleMode then
+                    -- Single target: match by USERNAME, bypass team filter entirely
                     if p.Name == Config.SelectedTarget then
                         table.insert(list, p)
                     end
@@ -567,7 +567,10 @@ local function toggleFling()
         return
     end
 
-    if Config.LoopFling then
+    -- Single Target mode works INDEPENDENTLY of Loop toggle
+    local useLoop = Config.LoopFling or (Config.SingleTargetLoop and Config.SelectedTarget ~= "")
+
+    if useLoop then
         startLoopFling()
     else
         startNormalFling()
@@ -584,6 +587,7 @@ local function onTouch(hit)
     if not Config.TouchFling then return end
     if not Config.Armed then return end
     if Config.LoopFling then return end
+    if Config.SingleTargetLoop and Config.SelectedTarget ~= "" then return end
 
     local model = hit:FindFirstAncestorOfClass("Model")
     if not model then return end
@@ -754,7 +758,7 @@ corner.Parent = Main
 local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, 0, 0, 34)
 Title.BackgroundTransparency = 1
-Title.Text = "FLING SUITE v4.6"
+Title.Text = "FLING SUITE v4.7"
 Title.TextColor3 = Color3.fromRGB(255, 70, 70)
 Title.Font = Enum.Font.GothamBlack
 Title.TextSize = 18
@@ -1078,7 +1082,7 @@ local LoopInfo = Instance.new("TextLabel")
 LoopInfo.Size = UDim2.new(1, -20, 0, 40)
 LoopInfo.Position = UDim2.new(0, 10, 0, 536)
 LoopInfo.BackgroundTransparency = 1
-LoopInfo.Text = "Team Detect ON: skips teammates via Team/TeamColor/Neutral.\nLoop ON: teleports INSIDE each target, spikes until velocity confirms flung."
+LoopInfo.Text = "Team Detect ON: skips teammates via Team/TeamColor/Neutral.\nSingle Target ON: ignores team filter — pick anyone, they get flung."
 LoopInfo.TextColor3 = Color3.fromRGB(120, 130, 145)
 LoopInfo.Font = Enum.Font.Gotham
 LoopInfo.TextSize = 9
@@ -1142,13 +1146,28 @@ TargetListLayout.Padding = UDim.new(0, 2)
 TargetListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 TargetListLayout.Parent = TargetListFrame
 
+-- Build display label for a player — USERNAME primary, display name secondary
+local function playerLabel(p)
+    local base = p.Name -- USERNAME (matches Config.SelectedTarget)
+    if p.DisplayName and p.DisplayName ~= "" and p.DisplayName ~= p.Name then
+        base = base .. "  (" .. p.DisplayName .. ")"
+    end
+    local info = TeamDetector.GetInfo(p)
+    if info and info.teamName then
+        base = base .. "  [" .. info.teamName .. "]"
+    elseif TeamDetector.IsTeammate(p) then
+        base = base .. "  [TEAMMATE]"
+    end
+    return base
+end
+
 local function refreshTargetList()
     for _, child in ipairs(TargetListFrame:GetChildren()) do
         if child:IsA("TextButton") then child:Destroy() end
     end
 
     local noneBtn = Instance.new("TextButton")
-    noneBtn.Size = UDim2.new(1, -8, 0, 24)
+    noneBtn.Size = UDim2.new(1, -8, 0, 26)
     noneBtn.LayoutOrder = 0
     noneBtn.BackgroundColor3 = (Config.SelectedTarget == "") and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(35, 40, 50)
     noneBtn.TextColor3 = Color3.fromRGB(220, 230, 240)
@@ -1163,26 +1182,34 @@ local function refreshTargetList()
         updateStatus()
     end)
 
-    local order = 1
+    -- ALL players in server (teammates included), sorted by username
+    local sorted = {}
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer then
-            local btn = Instance.new("TextButton")
-            btn.Size = UDim2.new(1, -8, 0, 24)
-            btn.LayoutOrder = order
-            order = order + 1
-            btn.BackgroundColor3 = (Config.SelectedTarget == p.Name) and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(35, 40, 50)
-            btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-            btn.Text = p.Name
-            btn.Font = Enum.Font.Gotham
-            btn.TextSize = 11
-            btn.Parent = TargetListFrame
-            btn.MouseButton1Click:Connect(function()
-                Config.SelectedTarget = p.Name
-                TargetDropdownBtn.Text = "Target: " .. p.Name
-                TargetListFrame.Visible = false
-                updateStatus()
-            end)
+            table.insert(sorted, p)
         end
+    end
+    table.sort(sorted, function(a, b) return a.Name:lower() < b.Name:lower() end)
+
+    local order = 1
+    for _, p in ipairs(sorted) do
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -8, 0, 26)
+        btn.LayoutOrder = order
+        order = order + 1
+        btn.BackgroundColor3 = (Config.SelectedTarget == p.Name) and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(35, 40, 50)
+        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        btn.Text = playerLabel(p)
+        btn.Font = Enum.Font.Gotham
+        btn.TextSize = 11
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        btn.Parent = TargetListFrame
+        btn.MouseButton1Click:Connect(function()
+            Config.SelectedTarget = p.Name  -- stored as USERNAME
+            TargetDropdownBtn.Text = "Target: " .. p.Name
+            TargetListFrame.Visible = false
+            updateStatus()
+        end)
     end
 end
 
@@ -1266,4 +1293,4 @@ _G.FlingSuite_Cleanup = function()
     end
 end
 
-print("[FlingSuite v4.6] Loaded. Dropdown + team detection active.")
+print("[FlingSuite v4.7] Loaded. Target list = usernames, all players, teammates included.")
