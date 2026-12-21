@@ -1,7 +1,6 @@
 --╔══════════════════════════════════════════════════════════════╗
---║  FLING SUITE v4.5 — Team Detection + Hold-Until-Flung        ║
---║  Server Team / TeamColor / Neutral / Attribute fallback      ║
---║  Skips teammates by default (toggleable)                      ║
+--║  FLING SUITE v4.6                                            ║
+--║  Team Detection + Hold-Until-Flung + Single Target Dropdown  ║
 --║  killywilliy build                                            ║
 --╚══════════════════════════════════════════════════════════════╝
 
@@ -32,8 +31,11 @@ local Config = {
     ToggleKey      = Enum.KeyCode.X,
     FireKey        = Enum.KeyCode.T,
     -- Team detection
-    TeamDetection   = true,   -- detect teams via server/color/neutral
-    FlingTeammates  = false,  -- false = skip teammates, true = fling everyone
+    TeamDetection   = true,
+    FlingTeammates  = false,
+    -- Single target
+    SelectedTarget   = "",
+    SingleTargetLoop = false,
     -- Loop timings
     LoopTeleportDelay    = 0.03,
     LoopSpikeDuration    = 0.5,
@@ -99,12 +101,6 @@ end
 -- ═══════════════════════════════════════════════════════════════
 -- TEAM DETECTOR
 -- ═══════════════════════════════════════════════════════════════
--- Reads team info from multiple signals:
---   1. player.Team (Team object — most reliable)
---   2. player.TeamColor (BrickColor — chat name color, team color)
---   3. player.Neutral (bool — true = free agent)
---   4. Custom attributes (games with their own team systems)
---   5. BodyColors (visual fallback)
 local TeamDetector = {}
 
 function TeamDetector.GetInfo(player)
@@ -121,7 +117,6 @@ function TeamDetector.GetInfo(player)
         hasAnyTeam  = false,
     }
 
-    -- 1. Team object
     local ok, team = pcall(function() return player.Team end)
     if ok and team then
         info.team     = team
@@ -132,19 +127,16 @@ function TeamDetector.GetInfo(player)
         info.hasAnyTeam = true
     end
 
-    -- 2. TeamColor property (BrickColor)
     local ok3, ptc = pcall(function() return player.TeamColor end)
     if ok3 and ptc then
         if not info.teamColor then info.teamColor = ptc end
     end
 
-    -- 3. Neutral flag
     local ok4, neutral = pcall(function() return player.Neutral end)
     if ok4 and neutral ~= nil then
         info.neutral = neutral
     end
 
-    -- 4. Custom attributes (games with custom team systems)
     local okA, attrTeam = pcall(function() return player:GetAttribute("Team") end)
     if okA and attrTeam then
         info.customTag = tostring(attrTeam)
@@ -157,7 +149,6 @@ function TeamDetector.GetInfo(player)
         end
     end
 
-    -- 5. BodyColors fallback (visual)
     if player.Character then
         local bc = player.Character:FindFirstChildOfClass("BodyColors")
         if bc then
@@ -169,7 +160,6 @@ function TeamDetector.GetInfo(player)
     return info
 end
 
--- Is target a teammate of LocalPlayer?
 function TeamDetector.IsTeammate(targetPlayer)
     if not Config.TeamDetection then return false end
     if not targetPlayer or targetPlayer == LocalPlayer then return false end
@@ -178,26 +168,21 @@ function TeamDetector.IsTeammate(targetPlayer)
     local them  = TeamDetector.GetInfo(targetPlayer)
     if not me or not them then return false end
 
-    -- Neutral players can't be teammates
     if me.neutral or them.neutral then
-        -- But if both have custom team tags and they match, treat as teammate
         if me.customTag and them.customTag and me.customTag == them.customTag then
             return true
         end
         return false
     end
 
-    -- Same Team object (strongest signal)
     if me.team and them.team and me.team == them.team then
         return true
     end
 
-    -- Same team name (teams can be duplicated by name)
     if me.teamName and them.teamName and me.teamName == them.teamName then
         return true
     end
 
-    -- Same TeamColor (BrickColor) — "name color" / "team color"
     if me.teamColor and them.teamColor then
         local ok, same = pcall(function() return me.teamColor == them.teamColor end)
         if ok and same then
@@ -205,7 +190,6 @@ function TeamDetector.IsTeammate(targetPlayer)
         end
     end
 
-    -- Same custom team tag
     if me.customTag and them.customTag and me.customTag == them.customTag then
         return true
     end
@@ -213,7 +197,6 @@ function TeamDetector.IsTeammate(targetPlayer)
     return false
 end
 
--- Is target an enemy (has team, different from mine)?
 function TeamDetector.IsEnemy(targetPlayer)
     if not Config.TeamDetection then return true end
     if not targetPlayer or targetPlayer == LocalPlayer then return false end
@@ -222,13 +205,11 @@ function TeamDetector.IsEnemy(targetPlayer)
     local them = TeamDetector.GetInfo(targetPlayer)
     if not me or not them then return true end
 
-    -- If either neutral, not an enemy (just free agent)
     if me.neutral or them.neutral then return false end
 
     return not TeamDetector.IsTeammate(targetPlayer)
 end
 
--- Human-readable team label for status display
 function TeamDetector.GetLabel(player)
     local info = TeamDetector.GetInfo(player)
     if not info then return "?" end
@@ -410,25 +391,32 @@ local function startNormalFling()
 end
 
 -- ═══════════════════════════════════════════════════════════════
--- LOOP FLING — TEAM-FILTERED + HOLD UNTIL FLUNG
+-- LOOP FLING — TEAM-FILTERED + SINGLE TARGET + HOLD UNTIL FLUNG
 -- ═══════════════════════════════════════════════════════════════
 local function getValidTargets()
     local list = {}
+    local singleMode = Config.SingleTargetLoop and Config.SelectedTarget ~= ""
+
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and p.Character then
-            -- TEAM FILTER: skip teammates unless override enabled
-            local skip = false
-            if Config.TeamDetection and not Config.FlingTeammates then
-                if TeamDetector.IsTeammate(p) then
-                    skip = true
-                end
-            end
+            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+            local hum = p.Character:FindFirstChildWhichIsA("Humanoid")
 
-            if not skip then
-                local hrp = p.Character:FindFirstChild("HumanoidRootPart")
-                local hum = p.Character:FindFirstChildWhichIsA("Humanoid")
-                if hrp and hum and hum.Health > 0 then
-                    table.insert(list, p)
+            if hrp and hum and hum.Health > 0 then
+                if singleMode then
+                    if p.Name == Config.SelectedTarget then
+                        table.insert(list, p)
+                    end
+                else
+                    local skip = false
+                    if Config.TeamDetection and not Config.FlingTeammates then
+                        if TeamDetector.IsTeammate(p) then
+                            skip = true
+                        end
+                    end
+                    if not skip then
+                        table.insert(list, p)
+                    end
                 end
             end
         end
@@ -479,7 +467,6 @@ local function startLoopFling()
                                     break
                                 end
 
-                                -- Teleport INSIDE target
                                 pcall(function()
                                     myHRP.CFrame = tHRP.CFrame
                                 end)
@@ -488,7 +475,6 @@ local function startLoopFling()
 
                                 if not flingActive then break end
 
-                                -- SPIKE AND HOLD
                                 local sLin, sAng = getSpikeValues()
                                 local holdStart = tick()
                                 local maxHold = holdStart + Config.LoopSpikeDuration
@@ -605,7 +591,6 @@ local function onTouch(hit)
     local target = Players:GetPlayerFromCharacter(model)
     if not target or target == LocalPlayer then return end
 
-    -- TEAM FILTER
     if Config.TeamDetection and not Config.FlingTeammates then
         if TeamDetector.IsTeammate(target) then return end
     end
@@ -755,7 +740,7 @@ ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
 local Main = Instance.new("Frame")
-Main.Size = UDim2.new(0, 320, 0, 600)
+Main.Size = UDim2.new(0, 320, 0, 760)
 Main.Position = UDim2.new(0, 20, 0, 20)
 Main.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
 Main.BorderSizePixel = 0
@@ -769,7 +754,7 @@ corner.Parent = Main
 local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, 0, 0, 34)
 Title.BackgroundTransparency = 1
-Title.Text = "FLING SUITE v4.5"
+Title.Text = "FLING SUITE v4.6"
 Title.TextColor3 = Color3.fromRGB(255, 70, 70)
 Title.Font = Enum.Font.GothamBlack
 Title.TextSize = 18
@@ -786,7 +771,6 @@ Status.TextSize = 11
 Status.TextXAlignment = Enum.TextXAlignment.Left
 Status.Parent = Main
 
--- Team status bar (shows your team + target count)
 local TeamStatus = Instance.new("TextLabel")
 TeamStatus.Size = UDim2.new(1, -20, 0, 18)
 TeamStatus.Position = UDim2.new(0, 10, 0, 52)
@@ -804,7 +788,6 @@ local function updateStatus()
         flingActive and "ON" or "OFF",
         resolveRig())
 
-    -- Team info line
     local myLabel = TeamDetector.GetLabel(LocalPlayer)
     local myInfo = TeamDetector.GetInfo(LocalPlayer)
     local teamStr = myLabel
@@ -828,7 +811,11 @@ local function updateStatus()
         end
     end
 
-    TeamStatus.Text = string.format("Team: %s | Targets: %d | Teammates: %d", teamStr, targetCount, teamCount)
+    local selStr = ""
+    if Config.SingleTargetLoop and Config.SelectedTarget ~= "" then
+        selStr = " | →" .. Config.SelectedTarget
+    end
+    TeamStatus.Text = string.format("Team: %s | Targets: %d | Teammates: %d%s", teamStr, targetCount, teamCount, selStr)
 end
 
 local function makeRigBtn(text, xPos, mode)
@@ -1091,13 +1078,122 @@ local LoopInfo = Instance.new("TextLabel")
 LoopInfo.Size = UDim2.new(1, -20, 0, 40)
 LoopInfo.Position = UDim2.new(0, 10, 0, 536)
 LoopInfo.BackgroundTransparency = 1
-LoopInfo.Text = "Team Detect ON: skips teammates via Team/TeamColor/Neutral.\nFling Mates ON: ignore team filter, fling everyone."
+LoopInfo.Text = "Team Detect ON: skips teammates via Team/TeamColor/Neutral.\nLoop ON: teleports INSIDE each target, spikes until velocity confirms flung."
 LoopInfo.TextColor3 = Color3.fromRGB(120, 130, 145)
 LoopInfo.Font = Enum.Font.Gotham
 LoopInfo.TextSize = 9
 LoopInfo.TextWrapped = true
 LoopInfo.TextXAlignment = Enum.TextXAlignment.Left
 LoopInfo.Parent = Main
+
+-- ═══════════════════════════════════════════════════════════════
+-- SINGLE TARGET SELECTOR
+-- ═══════════════════════════════════════════════════════════════
+local SingleTargetBtn = Instance.new("TextButton")
+SingleTargetBtn.Size = UDim2.new(1, -20, 0, 28)
+SingleTargetBtn.Position = UDim2.new(0, 10, 0, 580)
+SingleTargetBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
+SingleTargetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+SingleTargetBtn.Text = "Single Target Loop: OFF"
+SingleTargetBtn.Font = Enum.Font.GothamBold
+SingleTargetBtn.TextSize = 11
+SingleTargetBtn.Parent = Main
+local stbc = Instance.new("UICorner")
+stbc.CornerRadius = UDim.new(0, 6)
+stbc.Parent = SingleTargetBtn
+
+SingleTargetBtn.MouseButton1Click:Connect(function()
+    Config.SingleTargetLoop = not Config.SingleTargetLoop
+    SingleTargetBtn.Text = "Single Target Loop: " .. (Config.SingleTargetLoop and "ON" or "OFF")
+    SingleTargetBtn.BackgroundColor3 = Config.SingleTargetLoop and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(40, 45, 55)
+    updateStatus()
+end)
+
+local TargetDropdownBtn = Instance.new("TextButton")
+TargetDropdownBtn.Size = UDim2.new(1, -20, 0, 28)
+TargetDropdownBtn.Position = UDim2.new(0, 10, 0, 612)
+TargetDropdownBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 55)
+TargetDropdownBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+TargetDropdownBtn.Text = "Target: NONE"
+TargetDropdownBtn.Font = Enum.Font.Gotham
+TargetDropdownBtn.TextSize = 12
+TargetDropdownBtn.Parent = Main
+local tdbc = Instance.new("UICorner")
+tdbc.CornerRadius = UDim.new(0, 6)
+tdbc.Parent = TargetDropdownBtn
+
+local TargetListFrame = Instance.new("ScrollingFrame")
+TargetListFrame.Size = UDim2.new(1, -20, 0, 120)
+TargetListFrame.Position = UDim2.new(0, 10, 0, 644)
+TargetListFrame.BackgroundColor3 = Color3.fromRGB(22, 26, 34)
+TargetListFrame.BorderSizePixel = 0
+TargetListFrame.ScrollBarThickness = 4
+TargetListFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+TargetListFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+TargetListFrame.Visible = false
+TargetListFrame.ZIndex = 10
+TargetListFrame.Parent = Main
+local tlfc = Instance.new("UICorner")
+tlfc.CornerRadius = UDim.new(0, 6)
+tlfc.Parent = TargetListFrame
+
+local TargetListLayout = Instance.new("UIListLayout")
+TargetListLayout.Padding = UDim.new(0, 2)
+TargetListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+TargetListLayout.Parent = TargetListFrame
+
+local function refreshTargetList()
+    for _, child in ipairs(TargetListFrame:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+
+    local noneBtn = Instance.new("TextButton")
+    noneBtn.Size = UDim2.new(1, -8, 0, 24)
+    noneBtn.LayoutOrder = 0
+    noneBtn.BackgroundColor3 = (Config.SelectedTarget == "") and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(35, 40, 50)
+    noneBtn.TextColor3 = Color3.fromRGB(220, 230, 240)
+    noneBtn.Text = "(None — team filter applies)"
+    noneBtn.Font = Enum.Font.Gotham
+    noneBtn.TextSize = 11
+    noneBtn.Parent = TargetListFrame
+    noneBtn.MouseButton1Click:Connect(function()
+        Config.SelectedTarget = ""
+        TargetDropdownBtn.Text = "Target: NONE"
+        TargetListFrame.Visible = false
+        updateStatus()
+    end)
+
+    local order = 1
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(1, -8, 0, 24)
+            btn.LayoutOrder = order
+            order = order + 1
+            btn.BackgroundColor3 = (Config.SelectedTarget == p.Name) and Color3.fromRGB(60, 180, 110) or Color3.fromRGB(35, 40, 50)
+            btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+            btn.Text = p.Name
+            btn.Font = Enum.Font.Gotham
+            btn.TextSize = 11
+            btn.Parent = TargetListFrame
+            btn.MouseButton1Click:Connect(function()
+                Config.SelectedTarget = p.Name
+                TargetDropdownBtn.Text = "Target: " .. p.Name
+                TargetListFrame.Visible = false
+                updateStatus()
+            end)
+        end
+    end
+end
+
+TargetDropdownBtn.MouseButton1Click:Connect(function()
+    if TargetListFrame.Visible then
+        TargetListFrame.Visible = false
+    else
+        refreshTargetList()
+        TargetListFrame.Visible = true
+    end
+end)
 
 -- ═══════════════════════════════════════════════════════════════
 -- KEYBINDS
@@ -1116,9 +1212,16 @@ track("input", UserInputService.InputBegan:Connect(function(input, gp)
     end
 end))
 
--- Team change listener — update status when teams shift
 track("teamChanged", LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
     updateStatus()
+end))
+
+track("playerRemoving", Players.PlayerRemoving:Connect(function(p)
+    if p.Name == Config.SelectedTarget then
+        Config.SelectedTarget = ""
+        TargetDropdownBtn.Text = "Target: NONE"
+        updateStatus()
+    end
 end))
 
 -- ═══════════════════════════════════════════════════════════════
@@ -1139,7 +1242,6 @@ end
 
 updateStatus()
 
--- Periodic status refresh (team changes at runtime)
 task.spawn(function()
     while true do
         task.wait(2)
@@ -1164,4 +1266,4 @@ _G.FlingSuite_Cleanup = function()
     end
 end
 
-print("[FlingSuite v4.5] Loaded. Team detection active.")
+print("[FlingSuite v4.6] Loaded. Dropdown + team detection active.")
